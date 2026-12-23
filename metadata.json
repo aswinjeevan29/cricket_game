@@ -1,0 +1,6 @@
+{
+  "name": "Crease — 3D Multiplayer Cricket",
+  "description": "Realistic 3D cricket game with aerodynamic swing and spin physics, broadcast stadium atmosphere, solo play, and real-time multiplayer rooms to play with friends.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
