@@ -28,20 +28,20 @@ export function createOutfieldTexture(maxAnisotropy: number): {
   map: THREE.CanvasTexture;
   bumpMap: THREE.CanvasTexture;
 } {
-  const size = 1024;
+  const size = 2048;
   const c = document.createElement('canvas');
   c.width = size;
   c.height = size;
   const ctx = c.getContext('2d')!;
 
-  ctx.fillStyle = '#2d7a16';
+  ctx.fillStyle = '#38632c';
   ctx.fillRect(0, 0, size, size);
 
   // High-contrast alternating stadium mower stripes matching Dream Cricket broadcast turf
   const stripeCount = 22;
   const sw = size / stripeCount;
   for (let i = 0; i < stripeCount; i++) {
-    ctx.fillStyle = i % 2 === 0 ? 'rgba(98, 178, 42, 0.36)' : 'rgba(20, 74, 14, 0.24)';
+    ctx.fillStyle = i % 2 === 0 ? 'rgba(134, 163, 72, 0.23)' : 'rgba(15, 52, 19, 0.11)';
     ctx.fillRect(i * sw, 0, sw, size);
   }
 
@@ -62,12 +62,12 @@ export function createOutfieldTexture(maxAnisotropy: number): {
     seed = (seed * 16807) % 2147483647;
     return (seed - 1) / 2147483646;
   };
-  for (let i = 0; i < 18000; i++) {
+  for (let i = 0; i < 84000; i++) {
     const x = rand() * size;
     const y = rand() * size;
     const light = rand() > 0.48;
     ctx.fillStyle = light ? 'rgba(138, 214, 68, 0.16)' : 'rgba(16, 56, 12, 0.18)';
-    ctx.fillRect(x, y, 2, 2);
+    ctx.fillRect(x, y, 1, 1);
   }
 
   // Subtle outer stadium shading near rope edge
@@ -104,8 +104,8 @@ export function createPitchTexture(maxAnisotropy: number): {
   map: THREE.CanvasTexture;
   bumpMap: THREE.CanvasTexture;
 } {
-  const w = 512;
-  const h = 2048;
+  const w = 768;
+  const h = 4096;
   const c = document.createElement('canvas');
   c.width = w;
   c.height = h;
@@ -113,11 +113,11 @@ export function createPitchTexture(maxAnisotropy: number): {
 
   // Base rolled clay turf color (rich warm terracotta-tan matching Dream Cricket broadcast pitch)
   const baseGrad = ctx.createLinearGradient(0, 0, w, 0);
-  baseGrad.addColorStop(0, '#9a683a');
-  baseGrad.addColorStop(0.1, '#bb854e');
-  baseGrad.addColorStop(0.5, '#cc9a64');
-  baseGrad.addColorStop(0.9, '#bb854e');
-  baseGrad.addColorStop(1, '#9a683a');
+  baseGrad.addColorStop(0, '#766545');
+  baseGrad.addColorStop(0.1, '#98835f');
+  baseGrad.addColorStop(0.5, '#bfa77d');
+  baseGrad.addColorStop(0.9, '#98835f');
+  baseGrad.addColorStop(1, '#766545');
   ctx.fillStyle = baseGrad;
   ctx.fillRect(0, 0, w, h);
 
@@ -127,7 +127,7 @@ export function createPitchTexture(maxAnisotropy: number): {
     seed = (seed * 16807) % 2147483647;
     return (seed - 1) / 2147483646;
   };
-  for (let i = 0; i < 6500; i++) {
+  for (let i = 0; i < 58000; i++) {
     const x = rand() * w;
     const y = rand() * h;
     const shade = rand();
@@ -138,7 +138,7 @@ export function createPitchTexture(maxAnisotropy: number): {
     } else {
       ctx.fillStyle = 'rgba(244, 232, 198, 0.24)';
     }
-    ctx.fillRect(x, y, 2 + rand() * 3, 2 + rand() * 5);
+    ctx.fillRect(x, y, 1 + rand() * 2, 1 + rand() * 3);
   }
 
   // Subtle rough patches at good length / bowler footmarks
@@ -159,6 +159,20 @@ export function createPitchTexture(maxAnisotropy: number): {
   drawRoughPatch(w * 0.44, h * 0.78, 42, 110, 0.36);
   drawRoughPatch(w * 0.52, h * 0.65, 38, 90, 0.22);
   drawRoughPatch(w * 0.48, h * 0.35, 38, 90, 0.22);
+
+  // Broken tufts and spike scars at both popping creases.
+  for(const end of [-1,1]) {
+    for(let j=0;j<62;j++) {
+      const px=w*(.31+rand()*.4);
+      const py=h*(.5+end*(.34+rand()*.077));
+      for(let k=0;k<22;k++) {
+        ctx.fillStyle = rand()<.8?'rgba(54,36,20,.19)':'rgba(247,213,154,.28)';
+        ctx.beginPath();
+        ctx.ellipse(px+rand()*22,py+rand()*29,1+rand()*2,1+rand()*5,rand()-.5,0,2*Math.PI);
+        ctx.fill();
+      }
+    }
+  }
 
   // Subtle hairline cracks
   ctx.strokeStyle = 'rgba(110, 90, 62, 0.22)';
@@ -183,7 +197,7 @@ export function createPitchTexture(maxAnisotropy: number): {
 
   ctx.strokeStyle = '#f8f8f2';
   ctx.fillStyle = '#f8f8f2';
-  ctx.lineWidth = 10;
+  ctx.lineWidth = 9;
 
   for (const dir of [-1, 1]) {
     const bowlingZ = dir * 10.06;
@@ -439,7 +453,7 @@ export function createWillowTexture(maxAnisotropy: number): THREE.CanvasTexture 
 /**
  * Generates boundary perimeter LED advertising board strip texture.
  */
-export function createPerimeterBoardTexture(maxAnisotropy: number, matchupLabel = 'IND vs AUS'): THREE.CanvasTexture {
+export function createPerimeterBoardTexture(maxAnisotropy: number, matchupLabel = 'IND vs AUS', event=false): THREE.CanvasTexture {
   const w = 1024;
   const h = 96;
   const c = document.createElement('canvas');
@@ -447,10 +461,13 @@ export function createPerimeterBoardTexture(maxAnisotropy: number, matchupLabel 
   c.height = h;
   const ctx = c.getContext('2d')!;
 
-  const panels = [
+  const eventColor = /WICKET|NO BALL/.test(matchupLabel)?'#cf313e':'#008e87';
+  const panels = event ? Array.from({length:4},(_,index)=>({
+    bg:index%2===0?eventColor:'#0b2038',accent:'#d6f551',text:matchupLabel
+  })) : [
     { bg: '#0a3366', accent: '#f47a20', text: matchupLabel },
-    { bg: '#0d2e22', accent: '#d8ae52', text: 'WORLD SERIES' },
-    { bg: '#6e1620', accent: '#f5f3ec', text: 'LIVE 3D' },
+    { bg: '#0d2e22', accent: '#ccf82a', text: 'NIGHT SERIES' },
+    { bg: '#142e46', accent: '#f5f3ec', text: 'CREASE' },
     { bg: '#13283d', accent: '#e5bf69', text: 'ROYAL OVAL' },
   ];
   const pw = w / panels.length;
@@ -459,14 +476,14 @@ export function createPerimeterBoardTexture(maxAnisotropy: number, matchupLabel 
     ctx.fillRect(idx * pw, 0, pw, h);
     ctx.fillStyle = p.accent;
     ctx.fillRect(idx * pw, h - 10, pw, 10);
-    ctx.font = 'bold 34px sans-serif';
+    ctx.font = event ? '900 49px sans-serif':'bold 34px sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = '#f8f7f2';
-    ctx.fillText(p.text, idx * pw + pw / 2, h / 2 - 2);
+    ctx.fillText(p.text, idx * pw + pw / 2, h / 2 - 2,pw-20);
   });
 
-  const tex = applyTextureDefaults(new THREE.CanvasTexture(c), maxAnisotropy, true, -6, 1);
+  const tex = applyTextureDefaults(new THREE.CanvasTexture(c), maxAnisotropy, true, -22, 1);
   tex.offset.x = 1;
   return tex;
 }
@@ -554,18 +571,31 @@ export function createScoreboardTexture(maxAnisotropy: number) {
  */
 export function createSkyDomeTexture(): THREE.CanvasTexture {
   const c = document.createElement('canvas');
-  c.width = 32;
-  c.height = 512;
+  c.width = 2048;
+  c.height = 1024;
   const ctx = c.getContext('2d')!;
-  const g = ctx.createLinearGradient(0, 0, 0, 512);
-  g.addColorStop(0.0, '#0d53a8');
-  g.addColorStop(0.24, '#2982d8');
-  g.addColorStop(0.45, '#78beff');
-  g.addColorStop(0.52, '#cce9ff');
-  g.addColorStop(0.56, '#dceeff');
-  g.addColorStop(1.0, '#1e4a1c');
+  const g = ctx.createLinearGradient(0, 0, 0, 1024);
+  g.addColorStop(0, '#071332');
+  g.addColorStop(0.36, '#274b84');
+  g.addColorStop(0.405, '#637eb0');
+  g.addColorStop(0.448, '#de9180');
+  g.addColorStop(0.48, '#ffcb86');
+  g.addColorStop(0.5, '#f6e5c2');
+  g.addColorStop(1, '#384126');
   ctx.fillStyle = g;
-  ctx.fillRect(0, 0, 32, 512);
+  ctx.fillRect(0, 0, 2048, 1024);
+  let seed = 841;
+  const random = () => (seed = seed * 16807 % 2147483647) / 2147483647;
+  for (let i = 0; i < 75; i++) {
+    const x = random() * 2048;
+    const y = 315 + random() * 154;
+    for (let j = 0; j < 18; j++) {
+      ctx.fillStyle = y < 421 ? 'rgba(18,32,68,0.064)' : 'rgba(95,61,96,0.053)';
+      ctx.beginPath();
+      ctx.ellipse(x + random() * 150, y + random() * 7, 10 + random() * 56, 2 + random() * 7, -0.03, 0, 2*Math.PI);
+      ctx.fill();
+    }
+  }
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
@@ -634,4 +664,25 @@ export function createPlayerFaceTexture(): THREE.CanvasTexture {
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
   return tex;
+}
+
+export function lampTexture(glow: boolean) {
+  const c = document.createElement('canvas');
+  c.width = 384; c.height = glow ? 384 : 144;
+  const g = c.getContext('2d')!;
+  if (glow) {
+    const radial = g.createRadialGradient(192,192,0,192,192,192);
+    radial.addColorStop(0,'rgba(255,252,227,0.88)');
+    radial.addColorStop(0.24,'rgba(255,242,215,0.38)');
+    radial.addColorStop(0.51,'rgba(255,226,198,0.09)');
+    radial.addColorStop(1,'rgba(173,210,255,0)');
+    g.fillStyle = radial; g.fillRect(0,0,384,384);
+  } else {
+    g.fillStyle='#38485a'; g.fillRect(0,0,384,144);
+    g.fillStyle='#ffffec';
+    for(let i=0;i<16;i++) for(let j=0;j<6;j++){
+      g.beginPath(); g.arc(i*24+12,j*24+12,10,0,Math.PI*2);g.fill();
+    }
+  }
+  return applyTextureDefaults(new THREE.CanvasTexture(c),4);
 }

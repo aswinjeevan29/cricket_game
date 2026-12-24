@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Copy, Check, RefreshCw, X } from 'lucide-react';
-import { getTeam, TEAM_CODES, TeamCode } from '../game/teams';
+import { competitionTeams, getTeam, isIPL, type TeamCode } from '../game/teams';
+import { CompetitionSwitch } from './Competition';
 import type { PublicRoomListing, RoomChatMessage, RoomSnapshot } from '../shared/protocol';
 
 interface LobbyModalProps {
@@ -12,6 +13,7 @@ interface LobbyModalProps {
   error: string | null;
   defaultRoomCode?: string;
   defaultTeamCode?: TeamCode;
+  defaultOvers: number;
   onClose: () => void;
   onClearError: () => void;
   onRefreshRooms: () => void;
@@ -32,6 +34,7 @@ export function LobbyModal({
   error,
   defaultRoomCode = '',
   defaultTeamCode = 'IND',
+  defaultOvers,
   onClose,
   onClearError,
   onRefreshRooms,
@@ -45,12 +48,23 @@ export function LobbyModal({
   const [name, setName] = useState('Player');
   const [myTeamCode, setMyTeamCode] = useState<TeamCode>(defaultTeamCode);
   const [codeInput, setCodeInput] = useState(defaultRoomCode);
-  const [overs, setOvers] = useState(2);
+  const [overs, setOvers] = useState(defaultOvers);
   const [battingFirst, setBattingFirst] = useState<'A' | 'B'>('A');
   const [chatText, setChatText] = useState('');
   const [copied, setCopied] = useState(false);
+  const [showInvite, setShowInvite] = useState(false);
 
   const isHost = room?.hostId === playerId;
+  const me = room?.players.find(p => p.id === playerId);
+  const opponent = room?.players.find(p => p.id !== playerId);
+
+  function joinRoom(code: string) {
+    const host = publicRooms.find(r => r.code === code)?.hostTeamCode;
+    const choice = host && (myTeamCode === host || isIPL(myTeamCode) !== isIPL(host))
+      ? competitionTeams(host).find(c => c !== host)!
+      : myTeamCode;
+    onJoinRoom(code, name.trim() || 'Challenger', choice);
+  }
   const inviteUrl = room ? `${window.location.origin}/?room=${room.code}` : '';
 
   const copyInvite = async () => {
@@ -60,17 +74,18 @@ export function LobbyModal({
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
     } catch {
+      setShowInvite(true);
       setCopied(false);
     }
   };
 
   return (
-    <div className="fixed inset-0 z-30 flex items-center justify-center p-4 bg-[#07130e]/78">
+    <div className="fixed inset-0 z-30 flex items-center justify-center p-4 bg-[#040d1c]/78">
       <div
         role="dialog"
         aria-modal="true"
         aria-label="Multiplayer Lobby"
-        className="w-full max-w-2xl rounded-lg bg-[#0d2119] border border-[#d8ae52]/35 text-[#f5f3ec] shadow-2xl overflow-hidden"
+        className="w-full max-w-2xl rounded-lg bg-[#081525] border border-[#ccff38]/35 text-[#ffffff] shadow-2xl overflow-hidden"
       >
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-white/10">
@@ -81,7 +96,7 @@ export function LobbyModal({
             >
               {room ? `Match Room · ${room.code}` : 'Play with Friends'}
             </h2>
-            <p className="text-xs text-[#9db8a8] mt-0.5">
+            <p className="text-xs text-[#b7c9dd] mt-0.5">
               {connected ? 'Connected to live match server' : 'Connecting to match server...'}
             </p>
           </div>
@@ -92,7 +107,7 @@ export function LobbyModal({
               onClose();
             }}
             aria-label="Close multiplayer lobby"
-            className="p-2 rounded text-[#c5d6cc] hover:text-white hover:bg-white/10 cursor-pointer"
+            className="p-2 rounded text-[#d3dfed] hover:text-white hover:bg-white/10 cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
@@ -116,7 +131,7 @@ export function LobbyModal({
             {/* Player Display Name & Team Selection */}
             <div className="space-y-3">
               <div>
-                <label htmlFor="mp-name" className="block text-xs font-medium text-[#d8ae52] uppercase tracking-wider mb-1.5">
+                <label htmlFor="mp-name" className="block text-xs font-medium text-[#ccff38] uppercase tracking-wider mb-1.5">
                   Your Name
                 </label>
                 <input
@@ -126,15 +141,16 @@ export function LobbyModal({
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder="Enter captain name"
-                  className="w-full px-3.5 py-2 rounded bg-[#081611] border border-white/15 text-[#f5f3ec] placeholder-[#728c7d] focus:outline-none focus:border-[#d8ae52]"
+                  className="w-full px-3.5 py-2 rounded bg-[#061121] border border-white/15 text-[#ffffff] placeholder-[#728c7d] focus:outline-none focus:border-[#ccff38]"
                 />
               </div>
               <div>
-                <span className="block text-xs font-medium text-[#d8ae52] uppercase tracking-wider mb-1.5">
-                  Select Your Team ({getTeam(myTeamCode).name})
-                </span>
-                <div className="grid grid-cols-4 sm:grid-cols-8 gap-1.5">
-                  {TEAM_CODES.map((code) => {
+                <div className="mb-3 flex items-center justify-between flex-wrap gap-2">
+                  <CompetitionSwitch team={myTeamCode} onSwitch={code => setMyTeamCode(code)} />
+                  <span className="text-xs font-semibold text-[#ccff38]">{getTeam(myTeamCode).name}</span>
+                </div>
+                <div className={isIPL(myTeamCode) ? 'grid grid-cols-5 sm:grid-cols-10 gap-1.5' : 'grid grid-cols-4 sm:grid-cols-8 gap-1.5'}>
+                  {competitionTeams(myTeamCode).map((code) => {
                     const t = getTeam(code);
                     const active = code === myTeamCode;
                     return (
@@ -142,10 +158,12 @@ export function LobbyModal({
                         key={code}
                         type="button"
                         onClick={() => setMyTeamCode(code)}
+                        aria-pressed={active}
+                        title={t.name}
                         className={`py-1.5 text-xs font-bold rounded border cursor-pointer ${
-                          active ? 'text-white border-[#d8ae52]' : 'bg-white/5 text-[#d7e2dc] border-transparent hover:bg-white/12'
+                          active ? 'text-white border-[#ccff38]' : 'bg-white/5 text-[#d7e2ed] border-transparent hover:bg-white/12'
                         }`}
-                        style={active ? { backgroundColor: t.primaryCss } : undefined}
+                        style={active ? { backgroundColor: t.primaryCss, backgroundImage: 'linear-gradient(#02091455,#02091466)' } : undefined}
                       >
                         {code}
                       </button>
@@ -157,11 +175,11 @@ export function LobbyModal({
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               {/* Create Private Room */}
-              <div className="p-4 rounded bg-[#091812] border border-white/10 space-y-4">
-                <h3 className="text-base font-semibold text-[#f5f3ec]">Host a Match</h3>
+              <div className="p-4 rounded bg-[#0e2036] border border-white/10 space-y-4">
+                <h3 className="text-base font-semibold text-[#ffffff]">Host a Match</h3>
 
                 <div>
-                  <span className="block text-xs text-[#9db8a8] mb-1.5">Overs per Innings</span>
+                  <span className="block text-xs text-[#b7c9dd] mb-1.5">Overs per Innings</span>
                   <div className="flex gap-1.5">
                     {[1, 2, 5].map((o) => (
                       <button
@@ -170,8 +188,8 @@ export function LobbyModal({
                         onClick={() => setOvers(o)}
                         className={`flex-1 py-1.5 text-sm font-semibold rounded cursor-pointer transition-colors ${
                           overs === o
-                            ? 'bg-[#d8ae52] text-[#0b1d15]'
-                            : 'bg-white/5 text-[#d7e2dc] hover:bg-white/10'
+                            ? 'bg-[#ccff38] text-[#081525]'
+                            : 'bg-white/5 text-[#d7e2ed] hover:bg-white/10'
                         }`}
                       >
                         {o}
@@ -181,15 +199,15 @@ export function LobbyModal({
                 </div>
 
                 <div>
-                  <span className="block text-xs text-[#9db8a8] mb-1.5">First Role</span>
+                  <span className="block text-xs text-[#b7c9dd] mb-1.5">First Role</span>
                   <div className="flex gap-1.5">
                     <button
                       type="button"
                       onClick={() => setBattingFirst('A')}
                       className={`flex-1 py-1.5 text-sm font-semibold rounded cursor-pointer transition-colors ${
                         battingFirst === 'A'
-                          ? 'bg-[#2a6b48] text-white'
-                          : 'bg-white/5 text-[#d7e2dc] hover:bg-white/10'
+                          ? 'bg-[#3767a2] text-white'
+                          : 'bg-white/5 text-[#d7e2ed] hover:bg-white/10'
                       }`}
                     >
                       Bat First
@@ -199,8 +217,8 @@ export function LobbyModal({
                       onClick={() => setBattingFirst('B')}
                       className={`flex-1 py-1.5 text-sm font-semibold rounded cursor-pointer transition-colors ${
                         battingFirst === 'B'
-                          ? 'bg-[#2a6b48] text-white'
-                          : 'bg-white/5 text-[#d7e2dc] hover:bg-white/10'
+                          ? 'bg-[#3767a2] text-white'
+                          : 'bg-white/5 text-[#d7e2ed] hover:bg-white/10'
                       }`}
                     >
                       Bowl First
@@ -211,17 +229,17 @@ export function LobbyModal({
                 <button
                   type="button"
                   onClick={() => onCreateRoom(name.trim() || 'Captain', myTeamCode, overs, battingFirst)}
-                  className="w-full py-2.5 rounded font-bold bg-[#d8ae52] text-[#0b1d15] hover:bg-[#e5bf69] transition-colors cursor-pointer"
+                  className="w-full py-2.5 rounded font-bold bg-[#ccff38] text-[#081525] hover:bg-[#e2ff87] transition-colors cursor-pointer"
                 >
                   Create Room
                 </button>
               </div>
 
               {/* Join by Code */}
-              <div className="p-4 rounded bg-[#091812] border border-white/10 flex flex-col justify-between space-y-4">
+              <div className="p-4 rounded bg-[#0e2036] border border-white/10 flex flex-col justify-between space-y-4">
                 <div className="space-y-3">
-                  <h3 className="text-base font-semibold text-[#f5f3ec]">Join with Room Code</h3>
-                  <label htmlFor="mp-code" className="block text-xs text-[#9db8a8]">
+                  <h3 className="text-base font-semibold text-[#ffffff]">Join with Room Code</h3>
+                  <label htmlFor="mp-code" className="block text-xs text-[#b7c9dd]">
                     Ask your friend for their 4-character room code
                   </label>
                   <input
@@ -231,14 +249,14 @@ export function LobbyModal({
                     value={codeInput}
                     onChange={(e) => setCodeInput(e.target.value.toUpperCase())}
                     placeholder="e.g. K7M4"
-                    className="w-full px-3.5 py-2.5 rounded bg-[#081611] border border-white/15 font-mono text-lg tracking-widest text-center uppercase text-[#f5f3ec] placeholder-[#5c7868] focus:outline-none focus:border-[#d8ae52]"
+                    className="w-full px-3.5 py-2.5 rounded bg-[#061121] border border-white/15 font-mono text-lg tracking-widest text-center uppercase text-[#ffffff] placeholder-[#5c7868] focus:outline-none focus:border-[#ccff38]"
                   />
                 </div>
                 <button
                   type="button"
                   disabled={!codeInput.trim()}
-                  onClick={() => onJoinRoom(codeInput.trim(), name.trim() || 'Challenger', myTeamCode)}
-                  className="w-full py-2.5 rounded font-bold bg-[#1d5e3f] text-white hover:bg-[#24734d] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                  onClick={() => joinRoom(codeInput.trim())}
+                  className="w-full py-2.5 rounded font-bold bg-[#254361] text-white hover:bg-[#355672] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
                 >
                   Join Match
                 </button>
@@ -248,38 +266,38 @@ export function LobbyModal({
             {/* Active Open Rooms */}
             <div>
               <div className="flex items-center justify-between mb-2">
-                <span className="text-xs font-medium uppercase tracking-wider text-[#9db8a8]">
+                <span className="text-xs font-medium uppercase tracking-wider text-[#b7c9dd]">
                   Active Rooms
                 </span>
                 <button
                   type="button"
                   onClick={onRefreshRooms}
-                  className="inline-flex items-center gap-1 text-xs text-[#d8ae52] hover:underline cursor-pointer"
+                  className="inline-flex items-center gap-1 text-xs text-[#ccff38] hover:underline cursor-pointer"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
                   Refresh
                 </button>
               </div>
               {publicRooms.length === 0 ? (
-                <div className="text-xs text-[#7c9989] py-3 text-center border border-dashed border-white/10 rounded">
+                <div className="text-xs text-[#a8bed9] py-3 text-center border border-dashed border-white/10 rounded">
                   No active rooms yet. Host a match and share the code with a friend.
                 </div>
               ) : (
                 <div className="divide-y divide-white/10 border border-white/10 rounded overflow-hidden">
                   {publicRooms.map((r) => (
-                    <div key={r.code} className="flex items-center justify-between px-4 py-2.5 bg-[#091812]">
+                    <div key={r.code} className="flex items-center justify-between px-4 py-2.5 bg-[#0e2036]">
                       <div className="text-sm">
-                        <span className="font-mono font-semibold text-[#d8ae52] mr-2.5">{r.code}</span>
+                        <span className="font-mono font-semibold text-[#ccff38] mr-2.5">{r.code}</span>
                         <span className="text-[#e8e5db]">{r.hostName}</span>
-                        <span className="text-xs text-[#8ea89a] ml-2">
-                          · {r.totalOvers} ov · {r.playerCount}/2
+                        <span className="text-xs text-[#a8bed9] ml-2">
+                          · {isIPL(r.hostTeamCode) ? 'IPL' : 'International'} · {r.hostTeamCode} · {r.totalOvers} ov · {r.playerCount}/2
                         </span>
                       </div>
                       <button
                         type="button"
                         disabled={r.playerCount >= 2 || r.status !== 'lobby'}
-                        onClick={() => onJoinRoom(r.code, name.trim() || 'Challenger', myTeamCode)}
-                        className="px-3 py-1 text-xs font-semibold rounded bg-[#1d5e3f] text-white hover:bg-[#24734d] disabled:opacity-40 cursor-pointer"
+                        onClick={() => joinRoom(r.code)}
+                        className="px-3 py-1 text-xs font-semibold rounded bg-[#254361] text-white hover:bg-[#355672] disabled:opacity-40 cursor-pointer"
                       >
                         {r.playerCount >= 2 ? 'Full' : 'Join'}
                       </button>
@@ -292,23 +310,35 @@ export function LobbyModal({
         ) : (
           /* Inside Created / Joined Waiting Room */
           <div className="p-6 space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-4 p-4 rounded bg-[#091812] border border-[#d8ae52]/25">
+            <div className="flex flex-wrap items-center justify-between gap-4 p-4 rounded bg-[#0e2036] border border-[#ccff38]/25">
               <div>
-                <div className="text-xs text-[#9db8a8] uppercase tracking-wider">Invite Code</div>
-                <div className="font-mono text-3xl font-bold tracking-widest text-[#d8ae52] tabular-nums">
+                <div className="text-xs text-[#b7c9dd] uppercase tracking-wider">Invite Code</div>
+                <div className="font-mono text-3xl font-bold tracking-widest text-[#ccff38] tabular-nums">
                   {room.code}
                 </div>
               </div>
               <button
                 type="button"
                 onClick={copyInvite}
-                className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold rounded bg-white/10 hover:bg-white/15 text-[#f5f3ec] cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold rounded bg-white/10 hover:bg-white/15 text-[#ffffff] cursor-pointer whitespace-nowrap"
               >
                 {copied ? <Check className="w-4 h-4 text-[#6ad68f]" /> : <Copy className="w-4 h-4" />}
                 {copied ? 'Copied Invite Link' : 'Copy Invite Link'}
               </button>
             </div>
 
+            {showInvite && <input aria-label="Invite link" className="w-full select-all" readOnly value={inviteUrl} />}
+            {me && (
+              <label className="room-team">
+                {isIPL(me.teamCode) ? 'IPL team' : 'National team'}
+                <select aria-label="Your team" value={me.teamCode}
+                  onChange={e => onUpdateSettings(undefined, undefined, e.target.value as TeamCode)}>
+                  {competitionTeams(me.teamCode).map(team => (
+                    <option value={team} key={team} disabled={team === opponent?.teamCode}>{getTeam(team).name}</option>
+                  ))}
+                </select>
+              </label>
+            )}
             {/* Players Roster */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {[0, 1].map((slotIdx) => {
@@ -318,23 +348,23 @@ export function LobbyModal({
                   <div
                     key={slotIdx}
                     className={`p-4 rounded border ${
-                      pl ? 'bg-[#112c22] border-[#d8ae52]/40' : 'bg-[#081510] border-dashed border-white/15'
+                      pl ? 'bg-[#1d344f] border-[#ccff38]/40' : 'bg-[#061121] border-dashed border-white/15'
                     }`}
                   >
-                    <div className="text-xs text-[#9db8a8] mb-1">
+                    <div className="text-xs text-[#b7c9dd] mb-1">
                       Player {slotIdx + 1} · {teamLabel}
                     </div>
                     {pl ? (
                       <div className="flex items-center justify-between">
-                        <span className="font-semibold text-base text-[#f5f3ec]">
+                        <span className="font-semibold text-base text-[#ffffff]">
                           {pl.name} · {getTeam(pl.teamCode).name} {pl.id === playerId ? '(You)' : ''}
                         </span>
-                        <span className="text-xs text-[#d8ae52]">
+                        <span className="text-xs text-[#ccff38]">
                           {pl.connected ? 'Ready' : 'Away'}
                         </span>
                       </div>
                     ) : (
-                      <div className="text-sm text-[#748e80]">Waiting for friend to join...</div>
+                      <div className="text-sm text-[#a8bed9]">Waiting for friend to join...</div>
                     )}
                   </div>
                 );
@@ -345,14 +375,14 @@ export function LobbyModal({
             {isHost && (
               <div className="flex flex-wrap items-center gap-4 text-sm">
                 <div className="flex items-center gap-2">
-                  <span className="text-[#9db8a8]">Overs:</span>
+                  <span className="text-[#b7c9dd]">Overs:</span>
                   {[1, 2, 5].map((ov) => (
                     <button
                       key={ov}
                       type="button"
                       onClick={() => onUpdateSettings(ov, undefined)}
                       className={`px-3 py-1 rounded font-semibold cursor-pointer ${
-                        room.totalOvers === ov ? 'bg-[#d8ae52] text-[#0b1d15]' : 'bg-white/10 text-[#e0dfd6]'
+                        room.totalOvers === ov ? 'bg-[#ccff38] text-[#081525]' : 'bg-white/10 text-[#e0dfd6]'
                       }`}
                     >
                       {ov}
@@ -370,15 +400,15 @@ export function LobbyModal({
             )}
 
             {/* Quick Room Chat */}
-            <div className="rounded bg-[#081510] border border-white/10 p-3 space-y-2">
+            <div className="rounded bg-[#061121] border border-white/10 p-3 space-y-2">
               <div className="max-h-24 overflow-y-auto space-y-1 text-xs">
                 {chat.length === 0 ? (
-                  <div className="text-[#698375]">Chat with your opponent while setting up...</div>
+                  <div className="text-[#a8bed9]">Chat with your opponent while setting up...</div>
                 ) : (
                   chat.map((m) => (
                     <div key={m.id}>
-                      <span className="font-semibold text-[#d8ae52]">{m.senderName}: </span>
-                      <span className="text-[#e6e3d8]">{m.text}</span>
+                      <span className="font-semibold text-[#ccff38]">{m.senderName}: </span>
+                      <span className="text-[#e5ecf8]">{m.text}</span>
                     </div>
                   ))
                 )}
@@ -397,11 +427,11 @@ export function LobbyModal({
                   value={chatText}
                   onChange={(e) => setChatText(e.target.value)}
                   placeholder="Say hello..."
-                  className="flex-1 px-3 py-1.5 text-xs rounded bg-[#0d2119] border border-white/15 text-[#f5f3ec] focus:outline-none focus:border-[#d8ae52]"
+                  className="flex-1 min-w-0 px-3 py-1.5 text-xs rounded bg-[#081525] border border-white/15 text-[#ffffff] focus:outline-none focus:border-[#ccff38]"
                 />
                 <button
                   type="submit"
-                  className="px-3 py-1.5 text-xs font-semibold rounded bg-white/10 hover:bg-white/15 text-[#f5f3ec] cursor-pointer"
+                  className="px-3 py-1.5 text-xs font-semibold rounded bg-white/10 hover:bg-white/15 text-[#ffffff] cursor-pointer"
                 >
                   Send
                 </button>
@@ -412,7 +442,7 @@ export function LobbyModal({
               <button
                 type="button"
                 onClick={onLeaveRoom}
-                className="px-4 py-2 text-sm text-[#c5d6cc] hover:text-white cursor-pointer"
+                className="px-4 py-2 text-sm text-[#d3dfed] hover:text-white cursor-pointer"
               >
                 Leave Room
               </button>
@@ -421,12 +451,12 @@ export function LobbyModal({
                   type="button"
                   disabled={room.players.length < 2}
                   onClick={onStartMatch}
-                  className="px-6 py-2.5 rounded font-bold bg-[#d8ae52] text-[#0b1d15] hover:bg-[#e5bf69] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                  className="px-6 py-2.5 rounded font-bold bg-[#ccff38] text-[#081525] hover:bg-[#e2ff87] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                 >
                   {room.players.length < 2 ? 'Waiting for Opponent...' : 'Start Match'}
                 </button>
               ) : (
-                <span className="text-sm text-[#d8ae52]">Waiting for host to start...</span>
+                <span className="text-sm text-[#ccff38]">Waiting for host to start...</span>
               )}
             </div>
           </div>

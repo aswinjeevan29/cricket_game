@@ -6,6 +6,15 @@
 export class CricketAudio {
   private ctx: AudioContext | null = null;
   private noiseBuffer: AudioBuffer | null = null;
+  private master?: GainNode;
+  private volume = 0.75;
+  setVolume(v: number) {
+    this.volume = Math.max(0, Math.min(1, v));
+    if (this.ctx && this.master) {
+      this.master.gain.setTargetAtTime(this.muted ? 0 : this.volume, this.ctx.currentTime, 0.015);
+    }
+  }
+
   private muted = false;
 
   unlock(): void {
@@ -15,7 +24,20 @@ export class CricketAudio {
         window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return;
       this.ctx = new AudioCtx();
+      this.master = this.ctx.createGain();
+      this.master.gain.value = this.muted ? 0 : this.volume;
+      this.master.connect(this.ctx.destination);
       this.buildNoiseBuffer();
+      const crowd = this.ctx.createBufferSource();
+      crowd.buffer = this.noiseBuffer;
+      crowd.loop = true;
+      const stadium = this.ctx.createBiquadFilter();
+      stadium.type = 'bandpass';
+      stadium.frequency.value = 580;
+      const bed = this.ctx.createGain();
+      bed.gain.value = 0.038;
+      crowd.connect(stadium).connect(bed).connect(this.master);
+      crowd.start();
     }
     if (this.ctx.state === 'suspended') {
       this.ctx.resume().catch(() => {});
@@ -24,6 +46,7 @@ export class CricketAudio {
 
   setMuted(m: boolean): void {
     this.muted = m;
+    this.setVolume(this.volume);
   }
 
   isMuted(): boolean {
@@ -42,9 +65,26 @@ export class CricketAudio {
     this.noiseBuffer = buf;
   }
 
-  /**
-   * Crisp wooden willow "thwack" scaled by shot timing quality (0..1).
-   */
+  footstep(z: number) {
+    if (!this.ctx || !this.master || this.muted || !this.noiseBuffer) return;
+    const ctx = this.ctx;
+    const thump = ctx.createBufferSource();
+    thump.buffer = this.noiseBuffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = 260;
+    const level = ctx.createGain();
+    level.gain.setValueAtTime(0.29, ctx.currentTime);
+    level.gain.exponentialRampToValueAtTime(0.001,ctx.currentTime + 0.11);
+    const pan = ctx.createPanner();
+    pan.refDistance = 8;
+    pan.positionZ.value = z;
+    pan.positionX.value = 0.7;
+    thump.connect(filter).connect(level).connect(pan).connect(this.master);
+    thump.start();
+    thump.stop(ctx.currentTime + 0.12);
+  }
+
   playBatHit(quality: number): void {
     if (this.muted || !this.ctx || !this.noiseBuffer) return;
     const now = this.ctx.currentTime;
@@ -62,7 +102,7 @@ export class CricketAudio {
     oscGain.gain.setValueAtTime(vol, now);
     oscGain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
 
-    osc.connect(oscGain).connect(this.ctx.destination);
+    osc.connect(oscGain).connect(this.master!);
     osc.start(now);
     osc.stop(now + 0.1);
 
@@ -78,7 +118,7 @@ export class CricketAudio {
     nGain.gain.setValueAtTime(vol * 0.85, now);
     nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
 
-    noise.connect(filter).connect(nGain).connect(this.ctx.destination);
+    noise.connect(filter).connect(nGain).connect(this.master!);
     noise.start(now);
     noise.stop(now + 0.065);
   }
@@ -94,7 +134,7 @@ export class CricketAudio {
     const gain = this.ctx.createGain();
     gain.gain.setValueAtTime(Math.min(0.28, strength * 0.25), now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
-    osc.connect(gain).connect(this.ctx.destination);
+    osc.connect(gain).connect(this.master!);
     osc.start(now);
     osc.stop(now + 0.07);
   }
@@ -123,7 +163,7 @@ export class CricketAudio {
       gain.gain.setValueAtTime(0.26 * (1 - idx * 0.14), now + delay);
       gain.gain.exponentialRampToValueAtTime(0.001, now + delay + 0.05);
 
-      osc.connect(filter).connect(gain).connect(this.ctx.destination);
+      osc.connect(filter).connect(gain).connect(this.master!);
       osc.start(now + delay);
       osc.stop(now + delay + 0.06);
     });
@@ -152,7 +192,7 @@ export class CricketAudio {
     gain.gain.linearRampToValueAtTime(peak, now + 0.18);
     gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
 
-    src.connect(filter).connect(gain).connect(this.ctx.destination);
+    src.connect(filter).connect(gain).connect(this.master!);
     src.start(now);
     src.stop(now + duration + 0.05);
   }
@@ -173,7 +213,7 @@ export class CricketAudio {
     gain.gain.linearRampToValueAtTime(0.11, now + 0.05);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
 
-    src.connect(filter).connect(gain).connect(this.ctx.destination);
+    src.connect(filter).connect(gain).connect(this.master!);
     src.start(now);
     src.stop(now + 0.2);
   }

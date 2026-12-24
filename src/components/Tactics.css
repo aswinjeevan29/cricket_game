@@ -1,0 +1,139 @@
+.tactics {
+  margin:auto; width:min(690px,95vw); max-height:94dvh; overflow:auto; scrollbar-width:thin;
+  background:#081525; color:#fff; border:var(--rule); border-top:3px solid var(--lime);
+  padding:0 22px 20px; border-radius:6px; animation:slide-up .2s ease-out; font-size:13px;
+}
+.tactics::backdrop { background:#030b19b3; backdrop-filter:blur(5px) }
+.tactics header, .tactics footer, .auto-shot, .field-presets, .field-selectors label {
+  display:flex; align-items:center; gap:12px;
+}
+.tactics header {
+  position:sticky; top:0; z-index:1; background:#081525; border-bottom:var(--rule);
+  justify-content:space-between; padding:16px 0; margin-bottom:16px;
+}
+.tactics h2 { font:italic 800 32px/1 var(--font-display); text-transform:uppercase }
+.tactics button, .tactics select {
+  color:white; border:var(--rule); border-radius:4px; background:#14283e;
+  display:flex; align-items:center; gap:9px; padding:9px 12px; font-weight:700; text-align:left;
+}
+.tactics button, .tactics select { scroll-margin-top:84px }
+.tactics button:hover:not(:disabled), .tactics select:hover { background:#233e5b }
+.tactics button[aria-pressed=true] { border-color:var(--lime); color:var(--lime); background:#caff3812 }
+.tactics header button, .field-presets button { padding:8px }
+.tactics .eyebrow { color:#b8cde5; display:block; margin:16px 0 8px }
+.tactics .group-picker { width:100%; margin-top:12px }
+.auto-shot p, .tactics footer { font-size:12px; color:#bccde0 }
+.auto-shot button { flex:none }
+.catalog { display:grid; grid-template-columns:repeat(3,1fr); gap:6px }
+.catalog.deliveries { grid-template-columns:repeat(4,1fr) }
+.catalog button { min-height:46px; font-size:12px }
+.catalog svg { flex:none; color:var(--lime) }
+.catalog small { display:block; font-size:11px; color:#c1cfe1; text-transform:capitalize; font-weight:500; margin-top:2px }
+.field-editor {
+  display:grid; grid-template-columns:1.2fr 1fr; align-items:center; gap:14px 20px;
+}
+.field-editor footer, .field-presets { grid-column:1 / -1 }
+.field-presets { gap:6px }
+.field-presets .eyebrow { margin:0 auto 0 0 }
+.field-presets select { min-width:180px }
+.field-map { text-align:center }
+.field-map svg { width:100%; max-height:310px; margin:auto; cursor:crosshair; touch-action:none; user-select:none }
+.field-map p { margin-top:4px; font-weight:700 }
+.field-map small { color:#d4dfea }
+.fielder { fill:white }
+.field-map .fielder { cursor:grab }
+.field-map svg:active { cursor:grabbing }
+.field-map .fielder.selected, .field-map .fielder:hover { fill:var(--lime) }
+.field-map .fielder.selected circle+circle, .field-map .fielder:hover circle+circle { stroke:var(--lime) }
+.field-selectors { display:grid; gap:5px }
+.field-selectors label { min-width:0; color:#bccde0 }
+.field-selectors span { width:20px; text-align:center; font-weight:700 }
+.field-selectors select { width:100%; min-width:0; padding:6px 10px; font-size:12px; font-weight:600 }
+.field-selectors .selected select { border-color:var(--lime) }
+.field-selectors .selected span { color:var(--lime) }
+.tactics footer { border-top:var(--rule); padding-top:14px; justify-content:space-between }
+.tactics footer .invalid { color:#ffa0ae }
+.tactics footer .invalid b { display:block }
+.tactics footer button { background:var(--lime); color:var(--navy); white-space:nowrap; padding:12px 18px }
+.tactics footer button:hover:not(:disabled) { background:#e5ff99 }
+.tactics footer button:disabled { opacity:.5 }
+
+.field-radar { position:absolute; left:var(--edge); bottom:var(--edge); width:clamp(110px,10vw,168px); opacity:.93 }
+.tactic-bar { margin:0 auto 6px; display:flex; gap:6px; justify-content:center; width:max-content; max-width:calc(100vw - 2 * var(--edge)) }
+.tactic-bar button {
+  background:var(--panel); border:var(--rule); border-radius:4px; padding:8px 12px;
+  display:flex; align-items:center; gap:7px; font-size:11px; white-space:nowrap; min-height:38px;
+}
+.tactic-bar kbd { padding:1px 5px; font-size:10px }
+.tactic-bar b { color:var(--lime); font-size:12px }
+.tactic-bar svg { flex:none }
+.broadcast .shot-wheel { width:68px; font-size:11px }
+.broadcast .shot-wheel svg { width:100%; height:auto }
+.broadcast .waiting { bottom:calc(var(--edge) + 156px) }
+
+@media(max-width:1060px), (max-height:580px) {
+  .field-radar { top:calc(var(--edge) + 158px); bottom:auto; width:clamp(100px,12vw,118px) }
+}
+@media(max-width:760px), (max-height:560px) {
+  .broadcast .waiting {
+    top:calc(var(--edge) + 144px); right:var(--edge); left:auto; bottom:auto; translate:none;
+    padding:6px 9px; font-size:11px;
+  }
+  .field-map small { display:block; font-size:11px }
+  .field-map small::before {
+    content:""; display:inline-block; width:7px; height:7px; margin-right:5px;
+    background:#ffbb68; border-radius:50%;
+  }
+}
+@media(max-width:760px) {
+  .field-radar { top:calc(var(--edge) + 142px) }
+  .catalog { grid-template-columns:repeat(2,1fr) }
+  .catalog.deliveries { grid-template-columns:repeat(2,1fr) }
+  .tactics { padding:0 14px 14px }
+  .tactics h2 { font-size:27px }
+  .broadcast .shot-wheel { width:60px }
+  .tactic-bar button { font-size:10px; padding:7px 8px }
+  .tactic-bar b { font-size:11px }
+  .tactic-bar kbd { display:none }
+}
+@media(max-width:600px) and (orientation:portrait) {
+  .field-editor { grid-template-columns:1fr; gap:10px }
+  .field-map svg { height:clamp(130px,24dvh,210px) }
+  .field-map p { font-size:12px }
+  .field-selectors { grid-template-columns:repeat(2,minmax(0,1fr)); gap:5px }
+  .field-selectors label { gap:3px }
+  .field-selectors select { font-size:11px; padding:9px 2px }
+  .field-selectors span { width:14px }
+  .field-presets select { min-width:0; flex:1 }
+  .field-presets .eyebrow { display:none }
+  .tactics footer { font-size:11px; padding-top:10px }
+  .tactics footer button { padding:10px }
+}
+@media(max-width:490px) {
+  .catalog button { padding:8px 6px; gap:5px; font-size:11px }
+  .catalog small { font-size:10px }
+  .auto-shot p { font-size:11px }
+  .broadcast .bowl-options>div:first-child button { padding-inline:1px; white-space:nowrap }
+  .tactic-bar button { padding-inline:5px; gap:4px }
+  .tactic-bar svg { width:11px }
+}
+@media(max-width:380px) {
+  .tactic-bar button { flex-wrap:wrap; max-width:132px; justify-content:center; gap:2px }
+  .tactic-bar b { width:100% }
+  .tactic-bar svg { display:none }
+}
+@media(max-height:560px) {
+  .field-radar { top:calc(var(--edge) + 100px); width:clamp(68px,24vh,98px) }
+  .tactics { padding-inline:12px }
+  .tactics header { padding:6px 0; margin-bottom:7px }
+  .field-editor { grid-template-columns:1fr 1.3fr; gap:7px }
+  .field-map svg { max-height:54dvh }
+  .field-selectors { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .field-selectors label { gap:1px }
+  .field-selectors select { padding:5px; font-size:11px }
+  .field-selectors span { width:15px }
+  .tactics footer { padding-top:7px; font-size:11px }
+  .tactics footer button { padding:7px 14px }
+  .broadcast .shot-wheel { width:48px }
+  .broadcast .waiting { top:calc(var(--edge) + 110px) }
+}

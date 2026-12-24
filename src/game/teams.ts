@@ -1,9 +1,11 @@
-/**
- * Current international men's cricket teams (2025/2026) with authentic kit colors,
- * jersey numbers, real players, roles, and calibrated physics ratings.
- */
+import { IPL_SQUADS } from './ipl';
 
-export type TeamCode = 'IND' | 'AUS' | 'ENG' | 'RSA' | 'NZ' | 'PAK' | 'SL' | 'WI';
+export type TeamCode = 'IND' | 'AUS' | 'ENG' | 'RSA' | 'NZ' | 'PAK' | 'SL' | 'WI' | keyof typeof IPL_SQUADS;
+export const INTERNATIONAL_CODES:TeamCode[]=['IND','AUS','ENG','RSA','NZ','PAK','SL','WI'];
+export const IPL_CODES:TeamCode[]=Object.keys(IPL_SQUADS) as TeamCode[];
+export const TEAM_CODES:TeamCode[]=[...INTERNATIONAL_CODES,...IPL_CODES];
+export const isIPL=(code:string)=>Object.hasOwn(IPL_SQUADS,code);
+export const competitionTeams=(code:string):TeamCode[]=>isIPL(code)?IPL_CODES:INTERNATIONAL_CODES;
 
 export type PlayerRole = 'BAT' | 'WK' | 'AR' | 'FAST' | 'SPIN';
 
@@ -13,6 +15,7 @@ export interface PlayerProfile {
   shortName: string; // e.g., "V. Kohli"
   backName: string;  // e.g., "KOHLI" (printed on jersey back)
   jerseyNumber: number;
+  overseas?: boolean;
   role: PlayerRole;
   battingPower: number; // 0.85 - 1.15 multiplier
   timingBonus: number;  // 0.00 - 0.025s forgiveness
@@ -32,9 +35,36 @@ export interface TeamDefinition {
   secondaryCss: string;
   flagColors: [string, string, string];
   players: PlayerProfile[];
+  squad?: PlayerProfile[];
+}
+
+function franchises() {
+  const teams = {} as Record<keyof typeof IPL_SQUADS,TeamDefinition>;
+  for(const code of Object.keys(IPL_SQUADS) as (keyof typeof IPL_SQUADS)[]) {
+    const {name,primary,secondary,players}=IPL_SQUADS[code];
+    const primaryColor=parseInt(primary.slice(1),16), secondaryColor=parseInt(secondary.slice(1),16);
+    const squad=players.map(([key,full,role,number,overseas],i):PlayerProfile=>{
+      const last=full.includes(' de ')?full.slice(full.indexOf(' de ')+1):full.split(' ').at(-1)!;
+      const bowling=role==='FAST'||role==='SPIN';
+      return {
+        id:'ipl-'+key, name:full, shortName:full[0]+'. '+last, backName:last.toUpperCase(),
+        jerseyNumber:number??(i+1), role, overseas,
+        battingPower:bowling?.9:role==='AR'?1.01:1.08,
+        timingBonus:bowling?.005:.016,
+        bowlingSpeedKph:role==='SPIN'?88:role==='FAST'?141:126,
+        skinTone:[0xaa6c47,0xc98b64,0x894c31,0xba7952][i%4],
+      };
+    });
+    teams[code]={code,name,nickname:code,primaryColor,secondaryColor,
+      primaryCss:primary,secondaryCss:secondary,flagColors:[primary,secondary,primary],
+      trouserColor:['SRH','RR','RCB'].includes(code)?secondaryColor:primaryColor,
+      padColor:primaryColor,players:squad.slice(0,11),squad};
+  }
+  return teams;
 }
 
 export const TEAMS: Record<TeamCode, TeamDefinition> = {
+  ...franchises(),
   IND: {
     code: 'IND',
     name: 'India',
@@ -237,10 +267,8 @@ export const TEAMS: Record<TeamCode, TeamDefinition> = {
   },
 };
 
-export const TEAM_CODES: TeamCode[] = ['IND', 'AUS', 'ENG', 'RSA', 'NZ', 'PAK', 'SL', 'WI'];
-
 export function getTeam(code: TeamCode | string | undefined): TeamDefinition {
-  if (code && code in TEAMS) {
+  if (code && Object.hasOwn(TEAMS,code)) {
     return TEAMS[code as TeamCode];
   }
   return TEAMS.IND;
@@ -249,5 +277,9 @@ export function getTeam(code: TeamCode | string | undefined): TeamDefinition {
 export function getTeamBowlers(code: TeamCode): PlayerProfile[] {
   const team = getTeam(code);
   const bowlers = team.players.filter((p) => p.role === 'FAST' || p.role === 'SPIN' || p.role === 'AR');
+  if(isIPL(code)) {
+    const pace=bowlers.find(p=>p.role==='FAST');
+    if(pace) return [pace,...bowlers.filter(p=>p!==pace)];
+  }
   return bowlers.length > 0 ? bowlers : team.players.slice(-4);
 }

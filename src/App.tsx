@@ -1,5 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Settings, CAMERAS, type Quality } from './components/Settings';
 import { LobbyModal } from './components/LobbyModal';
+import { Tactics, type TacticsMenu } from './components/Tactics';
+import { DELIVERIES, FIELDS, lookupShot, validField } from './game/tactics';
 import { PlayingHUD } from './components/PlayingHUD';
 import { ResultModal } from './components/ResultModal';
 import { TitleScreen } from './components/TitleScreen';
@@ -20,13 +23,11 @@ import type {
   ShotInput,
   Vec3,
 } from './game/types';
-import { getTeam, getTeamBowlers, type TeamCode } from './game/teams';
+import { competitionTeams, getTeam, getTeamBowlers, type TeamCode } from './game/teams';
 import { useMultiplayer } from './net/useMultiplayer';
 import { CameraPreset, CricketSceneEngine } from './scene/CricketScene';
 
 type AppScreen = 'title' | 'playing' | 'paused' | 'innings_break' | 'match_over';
-
-const CAMERA_CYCLE: CameraPreset[] = ['auto', 'batter', 'bowler', 'broadcast', 'aerial'];
 
 export default function App() {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
@@ -66,9 +67,17 @@ export default function App() {
   const [bowlingMeterActive, setBowlingMeterActive] = useState(false);
   const [bowlingMeterValue, setBowlingMeterValue] = useState(0.5);
 
+  const [ready, setReady] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [quality, setQuality] = useState<Quality>('auto');
+  const [volume, setVolume] = useState(1);
   const [muted, setMuted] = useState(false);
   const [cameraPreset, setCameraPreset] = useState<CameraPreset>('auto');
 
+  const [commentary, setCommentary] = useState(true);
+  const [menu, setMenu] = useState<TacticsMenu | null>(null);
+  const [field, setField] = useState(FIELDS[0].ids);
+  const [selectedShot, setSelectedShot] = useState<string | null>(null);
   const [aimDeg, setAimDeg] = useState(0);
   const [loft, setLoft] = useState(false);
   const [footwork, setFootwork] = useState<FootworkType>('front');
@@ -77,9 +86,7 @@ export default function App() {
   const [bowlerTargetX, setBowlerTargetX] = useState(0.12);
   const [bowlerTargetZ, setBowlerTargetZ] = useState(4.6);
 
-  const nextBallTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const aiBowlTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const aiBatTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const completedBall = useRef<{ inningsEnded: boolean; matchEnded: boolean; nextMatch: MatchState } | null>(null);
   const bowlMeterTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const bowlMeterStartRef = useRef<number>(0);
   const bowlMeterActiveRef = useRef(false);
@@ -96,10 +103,6 @@ export default function App() {
   playPhaseRef.current = playPhase;
   const aimDegRef = useRef(aimDeg);
   aimDegRef.current = aimDeg;
-  const loftRef = useRef(loft);
-  loftRef.current = loft;
-  const footworkRef = useRef(footwork);
-  footworkRef.current = footwork;
   const creaseOffsetRef = useRef(creaseOffsetX);
   creaseOffsetRef.current = creaseOffsetX;
   const selectedDeliveryRef = useRef(selectedDelivery);
@@ -112,13 +115,15 @@ export default function App() {
   bowlerTargetRef.current = { x: bowlerTargetX, z: bowlerTargetZ };
 
   const clearTimers = useCallback(() => {
-    if (nextBallTimerRef.current) clearTimeout(nextBallTimerRef.current);
-    if (aiBowlTimerRef.current) clearTimeout(aiBowlTimerRef.current);
-    if (aiBatTimerRef.current) clearTimeout(aiBatTimerRef.current);
+    completedBall.current = null;
+    setMenu(null);
+    setSelectedShot(null);
+    setField(FIELDS[0].ids);
+    setAimDeg(0);
+    setLoft(false);
+    setFootwork('front');
+    setCreaseOffsetX(0);
     if (bowlMeterTimerRef.current) clearInterval(bowlMeterTimerRef.current);
-    nextBallTimerRef.current = null;
-    aiBowlTimerRef.current = null;
-    aiBatTimerRef.current = null;
     bowlMeterTimerRef.current = null;
     setBowlingMeterActive(false);
   }, []);
@@ -168,65 +173,96 @@ export default function App() {
         : screen === 'playing'
         ? 'playing'
         : 'gameover';
-    engine.setAppMode(mappedMode);
     engine.setMatchRole(playerRole, isMultiplayer);
+    engine.setAppMode(isMultiplayer && screen === 'paused' ? 'playing' : mappedMode);
     engine.updateScoreboard(match);
 
     document.body.dataset.state = mappedMode;
   }, [screen, playerRole, isMultiplayer, match]);
 
-  // Schedule AI bowling delivery when solo player is batting
-  const scheduleAiBowl = useCallback((legalBalls: number) => {
-    if (aiBowlTimerRef.current) clearTimeout(aiBowlTimerRef.current);
-    aiBowlTimerRef.current = setTimeout(() => {
-      if (screenRef.current !== 'playing') return;
-      if (matchRef.current.mode !== 'solo') return;
-      if (playerRoleRef.current !== 'batting') return;
-      const inn = matchRef.current.currentInnings;
-      const bowlers = getTeamBowlers(inn.bowlingTeamCode as TeamCode);
-      const currentBowler = bowlers[inn.bowlerIndex % bowlers.length];
-      const bowlerStyle = currentBowler?.role === 'SPIN' ? 'SPIN' : 'FAST';
-      const plan = generateAiDeliveryPlan(legalBalls, bowlerStyle);
-      engineRef.current?.startDelivery(plan);
-    }, 850);
-  }, []);
+  // Keep the same opponent plan while browsing shots or pausing. The radar
+  // shows the field for the upcoming ball as soon as the batter takes guard.
+  const aiPlan = useMemo(() => {
+    if (match.mode !== 'solo' || playerRole !== 'batting') return null;
+    const inn = match.currentInnings;
+    const bowlers = getTeamBowlers(inn.bowlingTeamCode as TeamCode);
+    const bowler = bowlers[inn.bowlerIndex % bowlers.length];
+    const plan = generateAiDeliveryPlan(inn.legalBalls, bowler?.role === 'SPIN' ? 'SPIN' : 'FAST');
+    if (inn.fieldLock) plan.field = inn.fieldLock;
+    return plan;
+  }, [match, playerRole]);
+
+  useEffect(() => {
+    if (screen !== 'playing' || playPhase !== 'aiming' || !aiPlan) return;
+    setField(aiPlan.field ?? FIELDS[0].ids);
+    if (menu) return;
+    const timer = setTimeout(() => engineRef.current?.startDelivery(aiPlan), 2300);
+    return () => clearTimeout(timer);
+  }, [screen, aiPlan, playPhase, menu]);
+
+  useEffect(() => {
+    if (playPhase !== 'aiming') return;
+    const lock = match.currentInnings.fieldLock;
+    if (lock) setField(lock);
+    engineRef.current?.setField(lock ?? field);
+  }, [field, playPhase, match.currentInnings.fieldLock]);
+
+  useEffect(() => {
+    engineRef.current?.setBattingControls(aimDeg, loft, footwork, creaseOffsetX);
+    engineRef.current?.setShotPreset(selectedShot);
+  }, [aimDeg, loft, footwork, creaseOffsetX, selectedShot]);
+
+  useEffect(() => {
+    engineRef.current?.setCommentary(commentary);
+  }, [commentary]);
+
+  useEffect(() => {
+    if (screen !== 'playing' || playPhase !== 'outcome' || !completedBall.current) return;
+    const { matchEnded, inningsEnded } = completedBall.current;
+    const timer = setTimeout(() => {
+      completedBall.current = null;
+      if (matchEnded) setScreen('match_over');
+      else if (inningsEnded) setScreen('innings_break');
+      else engineRef.current?.prepareNextBall();
+    }, 2050);
+    return () => clearTimeout(timer);
+  }, [screen, playPhase, match]);
+
+  useEffect(() => {
+    if (screen === 'paused' && bowlMeterTimerRef.current) {
+      clearInterval(bowlMeterTimerRef.current);
+      bowlMeterTimerRef.current = null;
+      setBowlingMeterActive(false);
+    }
+  }, [screen]);
 
   // Wire multiplayer delivery events
   mpEventsRef.current.onDeliveryStarted = (_seq, plan) => {
+    completedBall.current = null;
+    setMenu(null);
+    setField(plan.field && validField(plan.field) ? plan.field : FIELDS[0].ids);
     setLastOutcome(null);
     engineRef.current?.prepareNextBall();
     engineRef.current?.startDelivery(plan);
   };
 
   mpEventsRef.current.onDeliveryResolved = ({ exitVel, hitOrigin, outcome, shot, match: nextMatch, inningsEnded, matchEnded }) => {
-    setLastOutcome(outcome);
-    setMatch(nextMatch);
-    engineRef.current?.updateScoreboard(nextMatch);
+    // Defer the scoreboard and modal until the ball reaches the rope or fielder.
+    completedBall.current = { nextMatch, inningsEnded, matchEnded };
     engineRef.current?.applyAuthoritativeResolution(exitVel, hitOrigin, outcome, shot);
-
-    if (nextBallTimerRef.current) clearTimeout(nextBallTimerRef.current);
-    nextBallTimerRef.current = setTimeout(() => {
-      if (matchEnded) {
-        setScreen('match_over');
-      } else if (inningsEnded) {
-        setScreen('innings_break');
-      } else {
-        engineRef.current?.prepareNextBall();
-      }
-    }, 2200);
   };
 
   // Transition into playing when multiplayer room transitions from lobby -> playing
   useEffect(() => {
-    if (!mp.room) return;
+    if (!mp.room || (completedBall.current && mp.room.status !== 'playing')) return;
     if (mp.room.status === 'playing' && mp.room.match) {
       setLobbyOpen(false);
       setMatch(mp.room.match);
-      if (screenRef.current !== 'playing') {
-        setScreen('playing');
-        setLastOutcome(null);
-        engineRef.current?.prepareNextBall();
-      }
+      clearTimers();
+      setSettingsOpen(false);
+      setScreen('playing');
+      setLastOutcome(null);
+      engineRef.current?.prepareNextBall();
     } else if (mp.room.status === 'innings_break' && mp.room.match) {
       setMatch(mp.room.match);
       setScreen('innings_break');
@@ -234,34 +270,14 @@ export default function App() {
       setMatch(mp.room.match);
       setScreen('match_over');
     }
-  }, [mp.room?.status, mp.room?.code]);
+  }, [mp.room?.status, mp.room?.code, mp.room?.battingFirst, clearTimers]);
 
   // Mount Three.js engine exactly once
   useEffect(() => {
     if (!canvasMountRef.current) return;
 
     const engine = new CricketSceneEngine(canvasMountRef.current, {
-      onPhaseChange: (phase) => {
-        setPlayPhase(phase);
-        // When solo player bowls and ball goes in flight, let AI batter react!
-        if (
-          phase === 'in_flight' &&
-          matchRef.current.mode === 'solo' &&
-          playerRoleRef.current === 'bowling'
-        ) {
-          if (aiBatTimerRef.current) clearTimeout(aiBatTimerRef.current);
-          const plan = createDeliveryPreset(
-            selectedDeliveryRef.current,
-            bowlerTargetRef.current.x,
-            bowlerTargetRef.current.z,
-          );
-          aiBatTimerRef.current = setTimeout(() => {
-            if (screenRef.current === 'playing' && playPhaseRef.current === 'in_flight') {
-              engine.applyAiShot(generateAiShotInput(plan));
-            }
-          }, 420);
-        }
-      },
+      onPhaseChange: setPlayPhase,
       onTimingUpdate: (progress01, inWindow) => {
         setTimingProgress(progress01);
         setTimingInWindow(inWindow);
@@ -273,35 +289,17 @@ export default function App() {
         mpRef.current.sendSwing(shot, contactPos);
       },
       onDeliveryResolved: (outcome) => {
-        // In multiplayer, server owns match state transitions
-        if (matchRef.current.mode === 'multiplayer') {
-          setLastOutcome(outcome);
-          return;
-        }
-
         setLastOutcome(outcome);
-        const applied = applyDeliveryOutcome(matchRef.current, outcome);
-        setMatch(applied.nextMatch);
-        engine.updateScoreboard(applied.nextMatch);
-
-        if (nextBallTimerRef.current) clearTimeout(nextBallTimerRef.current);
-        nextBallTimerRef.current = setTimeout(() => {
-          if (screenRef.current !== 'playing') return;
-          if (applied.matchEnded) {
-            setScreen('match_over');
-          } else if (applied.inningsEnded) {
-            setScreen('innings_break');
-          } else {
-            engine.prepareNextBall();
-            if (applied.nextMatch.currentInnings.battingTeam === 'A') {
-              scheduleAiBowl(applied.nextMatch.currentInnings.legalBalls);
-            }
-          }
-        }, 2050);
+        if (matchRef.current.mode === 'solo') {
+          completedBall.current = applyDeliveryOutcome(matchRef.current, outcome);
+        }
+        if (completedBall.current) setMatch(completedBall.current.nextMatch);
       },
     });
 
     engineRef.current = engine;
+    engine.updateScoreboard(matchRef.current);
+    const firstFrame = requestAnimationFrame(() => setReady(true));
     engine.setBattingControls(0, false, 'front');
     engine.setBowlerTarget(0.12, 4.6);
 
@@ -327,15 +325,22 @@ export default function App() {
       engine.updateScoreboard(m);
       engine.prepareNextBall();
       document.body.dataset.state = 'playing';
-      scheduleAiBowl(0);
     }
 
     return () => {
       clearTimers();
+      cancelAnimationFrame(firstFrame);
       engine.dispose();
       engineRef.current = null;
     };
-  }, [clearTimers, scheduleAiBowl]);
+  }, [clearTimers]);
+
+  useEffect(() => {
+    engineRef.current?.setQuality(quality);
+    engineRef.current?.setVolume(volume);
+    engineRef.current?.setMuted(muted);
+    engineRef.current?.setCameraPreset(cameraPreset);
+  }, [quality, volume, muted, cameraPreset]);
 
   const startSoloMatch = useCallback(
     (overs?: number) => {
@@ -361,66 +366,35 @@ export default function App() {
       setMatch(fresh);
       setLastOutcome(null);
       setScreen('playing');
-      engineRef.current?.setAppMode('playing');
       engineRef.current?.setMatchRole('batting', false);
+      engineRef.current?.setAppMode('playing');
       engineRef.current?.updateScoreboard(fresh);
       engineRef.current?.prepareNextBall();
       document.body.dataset.state = 'playing';
-      scheduleAiBowl(0);
     },
-    [clearTimers, selectedOvers, scheduleAiBowl],
+    [clearTimers, selectedOvers],
   );
 
-  const handleSelectTeamA = useCallback(
-    (code: TeamCode) => {
-      teamACodeRef.current = code;
-      setTeamACode(code);
-      const nextB = code === teamBCodeRef.current ? (code === 'IND' ? 'AUS' : 'IND') : teamBCodeRef.current;
-      if (nextB !== teamBCodeRef.current) {
-        teamBCodeRef.current = nextB;
-        setTeamBCode(nextB);
-      }
-      const preview = createMatchState({
-        mode: 'solo',
-        totalOvers: selectedOvers,
-        maxWickets: 5,
-        teamACode: code,
-        teamBCode: nextB,
-        teamAName: getTeam(code).name,
-        teamBName: getTeam(nextB).name,
-      });
-      setMatch(preview);
-      engineRef.current?.updateScoreboard(preview);
-    },
-    [selectedOvers],
-  );
-
-  const handleSelectTeamB = useCallback(
-    (code: TeamCode) => {
-      teamBCodeRef.current = code;
-      setTeamBCode(code);
-      const nextA = code === teamACodeRef.current ? (code === 'AUS' ? 'IND' : 'AUS') : teamACodeRef.current;
-      if (nextA !== teamACodeRef.current) {
-        teamACodeRef.current = nextA;
-        setTeamACode(nextA);
-      }
-      const preview = createMatchState({
-        mode: 'solo',
-        totalOvers: selectedOvers,
-        maxWickets: 5,
-        teamACode: nextA,
-        teamBCode: code,
-        teamAName: getTeam(nextA).name,
-        teamBName: getTeam(code).name,
-      });
-      setMatch(preview);
-      engineRef.current?.updateScoreboard(preview);
-    },
-    [selectedOvers],
-  );
+  const handleMatchup = useCallback((home: TeamCode, away: TeamCode) => {
+    const sides = competitionTeams(home);
+    if (home === away || !sides.includes(away)) return;
+    teamACodeRef.current = home;
+    teamBCodeRef.current = away;
+    setTeamACode(home);
+    setTeamBCode(away);
+    setMatch(createMatchState({
+      mode: 'solo',
+      totalOvers: selectedOvers,
+      maxWickets: 5,
+      teamACode: home,
+      teamBCode: away,
+      teamAName: getTeam(home).name,
+      teamBName: getTeam(away).name,
+    }));
+  }, [selectedOvers]);
 
   const handleSwing = useCallback(() => {
-    engineRef.current?.triggerBatterSwing();
+    if (playPhaseRef.current === 'in_flight') engineRef.current?.triggerBatterSwing();
   }, []);
 
   const releaseBowlingDelivery = useCallback((meterValue: number) => {
@@ -440,6 +414,8 @@ export default function App() {
       bowlerTargetRef.current.x + sign * accuracyErr * 0.45,
       bowlerTargetRef.current.z - accuracyErr * 1.35,
     );
+    basePlan.field = matchRef.current.currentInnings.fieldLock ?? field;
+    basePlan.frontFootOverstep = meterValue > .945;
     if (distFromCenter <= 0.08) {
       basePlan.speedKph = Math.min(152, basePlan.speedKph + 3);
     } else if (distFromCenter > 0.25) {
@@ -450,8 +426,9 @@ export default function App() {
       mpRef.current.bowlDelivery(basePlan);
     } else {
       engineRef.current?.startDelivery(basePlan);
+      engineRef.current?.applyAiShot(generateAiShotInput(basePlan));
     }
-  }, []);
+  }, [field]);
 
   const handleBowl = useCallback(() => {
     engineRef.current?.unlockAudio();
@@ -461,9 +438,9 @@ export default function App() {
     }
     if (playPhaseRef.current !== 'aiming') return;
 
-    // Start oscillating Dream Cricket-style release accuracy meter
+    // Start the oscillating accuracy meter.
     setBowlingMeterActive(true);
-    setBowlingMeterValue(0.08);
+    setBowlingMeterValue(0);
     bowlMeterStartRef.current = performance.now();
     if (bowlMeterTimerRef.current) clearInterval(bowlMeterTimerRef.current);
     bowlMeterTimerRef.current = setInterval(() => {
@@ -478,54 +455,63 @@ export default function App() {
     }, 24);
   }, [releaseBowlingDelivery]);
 
+  const handleShot = useCallback((id: string | null) => {
+    const shot = lookupShot(id);
+    if (shot) {
+      setAimDeg(shot.angle);
+      setLoft(shot.loft);
+      setFootwork(shot.footwork);
+    }
+    setSelectedShot(shot?.id ?? null);
+    setMenu(null);
+  }, []);
+
   const handleChangeAim = useCallback((deg: number) => {
-    const clamped = Math.max(-75, Math.min(75, deg));
-    setAimDeg(clamped);
-    engineRef.current?.setBattingControls(clamped, loftRef.current, footworkRef.current, creaseOffsetRef.current);
+    setSelectedShot(null);
+    setAimDeg(Math.max(-155, Math.min(155, deg)));
   }, []);
 
   const handleToggleLoft = useCallback(() => {
-    setLoft((prev) => {
-      const next = !prev;
-      engineRef.current?.setBattingControls(aimDegRef.current, next, footworkRef.current, creaseOffsetRef.current);
-      return next;
-    });
+    setSelectedShot(null);
+    setLoft(prev => !prev);
   }, []);
 
   const handleChangeFootwork = useCallback((fw: FootworkType) => {
+    setSelectedShot(null);
     setFootwork(fw);
-    engineRef.current?.setBattingControls(aimDegRef.current, loftRef.current, fw, creaseOffsetRef.current);
   }, []);
 
   const handleChangeCrease = useCallback((offsetX: number) => {
-    const clamped = Math.max(-0.35, Math.min(0.35, offsetX));
-    creaseOffsetRef.current = clamped;
-    setCreaseOffsetX(clamped);
-    engineRef.current?.setBattingControls(aimDegRef.current, loftRef.current, footworkRef.current, clamped);
+    setCreaseOffsetX(Math.max(-0.35, Math.min(0.35, offsetX)));
   }, []);
 
   const handleMoveBowlerTarget = useCallback((x: number, z: number) => {
-    const cx = Math.max(-0.85, Math.min(0.85, x));
+    const cx = Math.max(-1.25, Math.min(1.25, x));
     const cz = Math.max(-1.5, Math.min(7.8, z));
+    if ((selectedDeliveryRef.current === 'bouncer' && cz > 1.8) ||
+        (selectedDeliveryRef.current === 'yorker' && cz < 7.6)) {
+      setSelectedDelivery('fast');
+    }
     setBowlerTargetX(cx);
     setBowlerTargetZ(cz);
     engineRef.current?.setBowlerTarget(cx, cz);
   }, []);
 
+  const handleSelectDelivery = useCallback((delivery: DeliveryType) => {
+    const { x } = bowlerTargetRef.current;
+    if (delivery === 'yorker') handleMoveBowlerTarget(x, 7.8);
+    if (delivery === 'bouncer') handleMoveBowlerTarget(x, .5);
+    setSelectedDelivery(delivery);
+    setMenu(null);
+  }, [handleMoveBowlerTarget]);
+
   const handleCycleCamera = useCallback(() => {
-    setCameraPreset((prev) => {
-      const next = CAMERA_CYCLE[(CAMERA_CYCLE.indexOf(prev) + 1) % CAMERA_CYCLE.length];
-      engineRef.current?.setCameraPreset(next);
-      return next;
-    });
+    setCameraPreset(prev => CAMERAS[(CAMERAS.indexOf(prev) + 1) % CAMERAS.length]);
   }, []);
 
   const handleToggleMute = useCallback(() => {
-    setMuted((prev) => {
-      const next = !prev;
-      engineRef.current?.setMuted(next);
-      return next;
-    });
+    engineRef.current?.unlockAudio();
+    setMuted(prev => !prev);
   }, []);
 
   const handleStartSecondInnings = useCallback(() => {
@@ -538,8 +524,8 @@ export default function App() {
     setMatch(next);
     setLastOutcome(null);
     setScreen('playing');
+    engineRef.current?.setMatchRole('bowling', false);
     engineRef.current?.setAppMode('playing');
-    engineRef.current?.updateScoreboard(next);
     engineRef.current?.prepareNextBall();
   }, [clearTimers]);
 
@@ -559,15 +545,18 @@ export default function App() {
     setLobbyOpen(false);
     setLastOutcome(null);
     setScreen('title');
+    setMatch(createMatchState({ mode: 'solo', totalOvers: selectedOvers, teamACode, teamBCode }));
     engineRef.current?.prepareNextBall();
     document.body.dataset.state = 'title';
-  }, [clearTimers]);
+  }, [clearTimers, selectedOvers, teamACode, teamBCode]);
 
   // Unified Window Keyboard Listeners
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      if (lobbyOpen || settingsOpen || menu || !ready || target?.closest('input, textarea, select, dialog')) return;
+      if (target?.closest('button') && (e.code === 'Enter' || e.code === 'Space')) return;
+      if (e.repeat && !/^(Arrow|Key[WASDQE])/.test(e.code)) return;
 
       if (screenRef.current === 'title' && !lobbyOpen) {
         if (e.code === 'Enter' || e.code === 'Space') {
@@ -599,6 +588,12 @@ export default function App() {
       }
 
       if (screenRef.current !== 'playing') return;
+
+      if (playPhaseRef.current === 'aiming' && !bowlMeterActiveRef.current) {
+        if (playerRoleRef.current === 'batting' && e.code === 'KeyX') setMenu('shots');
+        if (playerRoleRef.current === 'bowling' && e.code === 'KeyB') setMenu('deliveries');
+        if (playerRoleRef.current === 'bowling' && e.code === 'KeyF' && !matchRef.current.currentInnings.fieldLock) setMenu('field');
+      }
 
       if (playerRoleRef.current === 'batting') {
         if (e.code === 'ArrowLeft' || e.code === 'KeyA') {
@@ -638,14 +633,8 @@ export default function App() {
         } else if (e.code === 'ArrowDown' || e.code === 'KeyS') {
           e.preventDefault();
           handleMoveBowlerTarget(bowlerTargetRef.current.x, bowlerTargetRef.current.z - 0.55);
-        } else if (e.code === 'Digit1') setSelectedDelivery('fast');
-        else if (e.code === 'Digit2') setSelectedDelivery('outswing');
-        else if (e.code === 'Digit3') setSelectedDelivery('inswing');
-        else if (e.code === 'Digit4') setSelectedDelivery('spin');
-        else if (e.code === 'Digit5') setSelectedDelivery('bouncer');
-        else if (e.code === 'Digit6') {
-          setSelectedDelivery('yorker');
-          handleMoveBowlerTarget(bowlerTargetRef.current.x, 7.9);
+        } else if (/^Digit[1-6]$/.test(e.code)) {
+          handleSelectDelivery(DELIVERIES[Number(e.code[5]) - 1].type);
         } else if (e.code === 'Space' && !e.repeat) {
           e.preventDefault();
           handleBowl();
@@ -657,6 +646,9 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     lobbyOpen,
+    settingsOpen,
+    menu,
+    ready,
     startSoloMatch,
     handleToggleMute,
     handleCycleCamera,
@@ -667,6 +659,7 @@ export default function App() {
     handleToggleLoft,
     handleSwing,
     handleMoveBowlerTarget,
+    handleSelectDelivery,
     handleBowl,
   ]);
 
@@ -676,20 +669,22 @@ export default function App() {
       (playerRole === 'bowling' && playPhase === 'in_flight'));
 
   return (
-    <div className="relative w-screen h-screen overflow-hidden bg-[#0b1612]">
+    <div className="relative w-screen h-screen overflow-hidden bg-[#081525]">
       {/* Isolated WebGL canvas container — never torn down on HUD updates */}
       <div ref={canvasMountRef} className="fixed inset-0 z-0" />
 
-      {screen === 'title' && !lobbyOpen && (
+      {!ready && <div className="intro z-50">CREASE<progress aria-label="Loading stadium" /></div>}
+      {ready && screen === 'title' && !lobbyOpen && (
         <TitleScreen
           selectedOvers={selectedOvers}
           teamACode={teamACode}
           teamBCode={teamBCode}
           onSelectOvers={setSelectedOvers}
-          onSelectTeamA={handleSelectTeamA}
-          onSelectTeamB={handleSelectTeamB}
+          onMatchup={handleMatchup}
+          onSettings={() => setSettingsOpen(true)}
           onStartSolo={() => startSoloMatch()}
           onOpenMultiplayer={() => {
+            engineRef.current?.unlockAudio();
             mp.ensureActive();
             setLobbyOpen(true);
           }}
@@ -707,6 +702,7 @@ export default function App() {
           error={mp.error}
           defaultRoomCode={urlRoomCode ?? ''}
           defaultTeamCode={teamACode}
+          defaultOvers={selectedOvers}
           onClose={() => setLobbyOpen(false)}
           onClearError={mp.clearError}
           onRefreshRooms={mp.refreshRooms}
@@ -719,7 +715,7 @@ export default function App() {
         />
       )}
 
-      {(screen === 'playing' || screen === 'paused') && (
+      {screen === 'playing' && (
         <PlayingHUD
           match={match}
           playerRole={playerRole}
@@ -739,6 +735,9 @@ export default function App() {
           footwork={footwork}
           creaseOffsetX={creaseOffsetX}
           selectedDelivery={selectedDelivery}
+          selectedShot={selectedShot}
+          field={field}
+          onMenu={setMenu}
           bowlerTargetX={bowlerTargetX}
           bowlerTargetZ={bowlerTargetZ}
           onToggleMute={handleToggleMute}
@@ -750,14 +749,7 @@ export default function App() {
           onChangeFootwork={handleChangeFootwork}
           onChangeCrease={handleChangeCrease}
           onSwing={handleSwing}
-          onSelectDelivery={(d) => {
-            setSelectedDelivery(d);
-            if (d === 'yorker') {
-              handleMoveBowlerTarget(bowlerTargetRef.current.x, 7.9);
-            } else if (d === 'bouncer') {
-              handleMoveBowlerTarget(bowlerTargetRef.current.x, 0.5);
-            }
-          }}
+          onSelectDelivery={handleSelectDelivery}
           onMoveBowlerTarget={handleMoveBowlerTarget}
           onBowl={handleBowl}
         />
@@ -768,11 +760,24 @@ export default function App() {
           mode={screen}
           match={match}
           isMultiplayer={isMultiplayer}
+          onSettings={() => setSettingsOpen(true)}
           onResume={() => setScreen('playing')}
           onStartSecondInnings={handleStartSecondInnings}
           onRestart={handleRestartMatch}
           onReturnTitle={handleReturnTitle}
         />
+      )}
+      {menu && screen === 'playing' && playPhase === 'aiming' && (
+        <Tactics menu={menu} field={field} selectedDelivery={selectedDelivery} selectedShot={selectedShot}
+          onShot={handleShot} onDelivery={handleSelectDelivery} onClose={() => setMenu(null)}
+          onApply={ids => { if (!match.currentInnings.fieldLock && validField(ids)) { setField(ids); setMenu(null); } }} />
+      )}
+
+      {settingsOpen && (
+        <Settings commentary={commentary} onCommentary={setCommentary} volume={volume} quality={quality} muted={muted} camera={cameraPreset}
+          onVolume={v => { setVolume(v); setMuted(false); }}
+          onQuality={setQuality} onToggleMute={handleToggleMute} onCamera={setCameraPreset}
+          onClose={() => setSettingsOpen(false)} />
       )}
     </div>
   );

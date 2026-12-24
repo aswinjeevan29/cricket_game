@@ -1,3 +1,5 @@
+import { runsOffBat } from './umpire';
+import { fieldFromIds, SHOTS, FIELDS } from './tactics';
 import {
   BallHistoryEntry,
   BatterStat,
@@ -10,25 +12,13 @@ import {
   MatchState,
   ShotInput,
 } from './types';
-import { createDeliveryPreset } from './physics';
+import { createDeliveryPreset, predictDeliveryTrajectory } from './physics';
 import { getTeam, getTeamBowlers, TeamCode } from './teams';
 
 /**
  * Balanced classic attacking cricket field setting (9 outfielders + wicketkeeper).
  */
-export const STANDARD_FIELD: FielderConfig[] = [
-  { id: 'wk', name: 'Keeper', baseX: 0.25, baseZ: 14.5, speed: 6.2 },
-  { id: 'slip', name: 'First Slip', baseX: 2.8, baseZ: 14.8, speed: 6.4 },
-  { id: 'point', name: 'Point', baseX: 21.5, baseZ: 7.5, speed: 7.4 },
-  { id: 'cover', name: 'Extra Cover', baseX: 24.5, baseZ: -12.0, speed: 7.4 },
-  { id: 'midoff', name: 'Mid-Off', baseX: 11.5, baseZ: -21.0, speed: 7.0 },
-  { id: 'midon', name: 'Mid-On', baseX: -11.5, baseZ: -21.0, speed: 7.0 },
-  { id: 'midwicket', name: 'Mid-Wicket', baseX: -24.5, baseZ: -10.5, speed: 7.5 },
-  { id: 'sqleg', name: 'Square Leg', baseX: -23.0, baseZ: 9.0, speed: 7.2 },
-  { id: 'longoff', name: 'Long-Off', baseX: 23.0, baseZ: -49.0, speed: 7.8 },
-  { id: 'longon', name: 'Long-On', baseX: -22.0, baseZ: -49.0, speed: 7.8 },
-  { id: 'deepmid', name: 'Deep Mid-Wicket', baseX: -48.0, baseZ: -21.0, speed: 7.8 },
-];
+export const STANDARD_FIELD: FielderConfig[] = fieldFromIds();
 
 function createBatterStats(teamCode: TeamCode): BatterStat[] {
   return getTeam(teamCode).players.map((p) => ({
@@ -78,6 +68,7 @@ export function createInningsState(
     fours: 0,
     sixes: 0,
     extras: 0,
+    wides: 0, noBalls: 0, shortBalls: 0, freeHit:false,
     bestShotMeters: 0,
     bestShotSpeedKph: 0,
     overRuns: [0],
@@ -146,6 +137,7 @@ export function calculateRequiredRate(runsNeeded: number, ballsLeft: number): st
 }
 
 export function formatBallLabel(outcome: DeliveryOutcome): string {
+  if (outcome.noBall) return outcome.runs>1 ? 'Nb+'+runsOffBat(outcome) : 'Nb';
   if (outcome.isWicket) return 'W';
   if (outcome.kind === 'wide') return 'Wd';
   if (outcome.kind === 'four') return '4';
@@ -163,7 +155,10 @@ export function applyDeliveryOutcome(
   outcome: DeliveryOutcome,
 ): { nextMatch: MatchState; inningsEnded: boolean; matchEnded: boolean } {
   const inn = match.currentInnings;
+  const batRuns=runsOffBat(outcome);
   const isLegal = !outcome.isExtra;
+  const chaseWon=match.inningsNumber===2 && match.targetRuns!==null && inn.runs+outcome.runs>=match.targetRuns;
+  const freeHit=!chaseWon && (!!outcome.noBall || (inn.freeHit && !isLegal));
   const prevLegalBalls = inn.legalBalls;
   const nextLegalBalls = prevLegalBalls + (isLegal ? 1 : 0);
 
@@ -198,8 +193,8 @@ export function applyDeliveryOutcome(
         : b.dismissalText;
     return {
       ...b,
-      runs: b.runs + (outcome.isExtra ? 0 : outcome.runs),
-      balls: b.balls + (isLegal ? 1 : 0),
+      runs: b.runs + batRuns,
+      balls: b.balls + Number(outcome.kind!=='wide' && !(outcome.noBall && outcome.timing===null)),
       fours: b.fours + (outcome.kind === 'four' ? 1 : 0),
       sixes: b.sixes + (outcome.kind === 'six' ? 1 : 0),
       out: b.out || outcome.isWicket,
@@ -226,7 +221,7 @@ export function applyDeliveryOutcome(
   if (outcome.isWicket && nextBatterIndex < nextBatterStats.length) {
     strikerIndex = nextBatterIndex;
     nextBatterIndex += 1;
-  } else if (!outcome.isExtra && outcome.runs % 2 === 1) {
+  } else if (batRuns % 2 === 1) {
     [strikerIndex, nonStrikerIndex] = [nonStrikerIndex, strikerIndex];
   }
 
@@ -244,7 +239,12 @@ export function applyDeliveryOutcome(
     legalBalls: nextLegalBalls,
     fours: inn.fours + (outcome.kind === 'four' ? 1 : 0),
     sixes: inn.sixes + (outcome.kind === 'six' ? 1 : 0),
-    extras: inn.extras + (outcome.isExtra ? 1 : 0),
+    extras: inn.extras + outcome.runs - batRuns,
+    wides: inn.wides + Number(outcome.kind==='wide'),
+    noBalls: inn.noBalls + Number(!!outcome.noBall),
+    freeHit,
+    fieldLock: freeHit && strikerIndex===inn.strikerIndex ? [...(outcome.field ?? inn.fieldLock ?? FIELDS[0].ids)] : undefined,
+    shortBalls: isOverComplete ? 0 : inn.shortBalls + Number(!!outcome.shortBall),
     bestShotMeters: Math.max(inn.bestShotMeters, outcome.distanceMeters),
     bestShotSpeedKph: Math.max(inn.bestShotSpeedKph, outcome.exitSpeedKph),
     overRuns: nextOverRuns,
@@ -259,14 +259,10 @@ export function applyDeliveryOutcome(
   };
 
   const maxLegalBalls = inn.maxOvers * 6;
-  const targetChased =
-    match.inningsNumber === 2 &&
-    match.targetRuns !== null &&
-    nextInnings.runs >= match.targetRuns;
   const allOut = nextInnings.wickets >= nextInnings.maxWickets;
   const oversComplete = nextInnings.legalBalls >= maxLegalBalls;
 
-  const inningsEnded = targetChased || allOut || oversComplete;
+  const inningsEnded = chaseWon || allOut || oversComplete;
 
   if (!inningsEnded) {
     return {
@@ -346,9 +342,9 @@ export function startSecondInnings(match: MatchState): MatchState {
 export function generateAiDeliveryPlan(legalBalls: number, bowlerRole: 'FAST' | 'SPIN' | 'AR' = 'FAST'): DeliveryPlan {
   let pool: DeliveryType[];
   if (bowlerRole === 'SPIN') {
-    pool = ['spin', 'spin', 'spin', 'inswing'];
+    pool = ['spin', 'spin', 'legbreak', 'googly', 'armball', 'flipper', 'slider', 'topspin', 'doosra'];
   } else {
-    pool = ['fast', 'outswing', 'inswing', 'bouncer', 'yorker', 'fast'];
+    pool = ['fast', 'outswing', 'inswing', 'bouncer', 'yorker', 'fast', 'slower', 'offcutter', 'legcutter'];
   }
   const pick = pool[(legalBalls + Math.floor(Math.random() * pool.length)) % pool.length];
 
@@ -362,7 +358,13 @@ export function generateAiDeliveryPlan(legalBalls: number, bowlerRole: 'FAST' | 
       ? 3.8 + Math.random() * 2.2
       : 2.8 + Math.random() * 4.4;
 
-  return createDeliveryPreset(pick, targetX, targetZ);
+  const delivery=createDeliveryPreset(pick,targetX,targetZ);
+  delivery.frontFootOverstep=Math.random()<.02;
+  const plan = pick==='bouncer' ? 'Short ball' : pick==='yorker' ? 'Death overs'
+    : bowlerRole==='SPIN' ? (delivery.spinRpm<0?'Leg spin':'Off spin')
+    : legalBalls<2 ? 'New ball' : legalBalls%6>3 ? 'Defend straight' : 'Balanced';
+  delivery.field = FIELDS.find(f=>f.name===plan)?.ids;
+  return delivery;
 }
 
 /**
@@ -381,6 +383,12 @@ export function generateAiShotInput(plan: DeliveryPlan): ShotInput {
     offset = (Math.random() - 0.5) * 0.08;
   }
 
+  const height = predictDeliveryTrajectory(plan).idealContactPos.y;
+  const options = SHOTS.filter(s => s.low <= height && height <= s.high && s.form !== 'leave');
+  if (options.length && Math.random() < 0.67) {
+    const shot = options[Math.floor(Math.random() * options.length)];
+    return { shotId:shot.id, aimAngleDeg:shot.angle, footwork:shot.footwork, loft:shot.loft, swingTimeOffsetSec:offset };
+  }
   const aimAngleDeg = (Math.random() - 0.5) * 115;
   const loft = Math.random() < 0.36;
   const footwork = plan.targetZ < 2.2 ? 'back' : 'front';

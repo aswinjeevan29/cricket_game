@@ -1,4 +1,7 @@
 import * as THREE from 'three';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import { tailoredShirt, shirtTexture } from './kit';
+import { WicketDynamics } from './WicketDynamics';
 import { PITCH_CONSTANTS } from '../game/types';
 import { createJerseyBackTexture, createPlayerFaceTexture, createWillowTexture } from './textures';
 
@@ -9,6 +12,7 @@ export interface WicketRig {
   stumpMat: THREE.MeshStandardMaterial;
   bailMat: THREE.MeshStandardMaterial;
   shattered: boolean;
+  dispose: () => void;
   reset: () => void;
   shatter: (impactVel: THREE.Vector3) => void;
   update: (dt: number) => void;
@@ -17,12 +21,16 @@ export interface WicketRig {
 export interface CricketerRig {
   root: THREE.Group;
   body: THREE.Group;
+  spine: THREE.Bone;
+  headPivot: THREE.Group;
   leftArmPivot: THREE.Group;
   rightArmPivot: THREE.Group;
   leftElbowPivot: THREE.Group;
   rightElbowPivot: THREE.Group;
   leftLegPivot: THREE.Group;
   rightLegPivot: THREE.Group;
+  leftAnkle: THREE.Group;
+  rightAnkle: THREE.Group;
   leftKneePivot: THREE.Group;
   rightKneePivot: THREE.Group;
   batPivot: THREE.Group | null;
@@ -135,7 +143,7 @@ export function createWicketRig(zPos: number, shadowTex: THREE.CanvasTexture): W
     new THREE.MeshBasicMaterial({ map: shadowTex, transparent: true, opacity: 0.62, depthWrite: false }),
   );
   sh.rotation.x = -Math.PI / 2;
-  sh.position.y = 0.014;
+  sh.position.y = 0.026;
   group.add(sh);
 
   const castOval = new THREE.Mesh(
@@ -144,10 +152,12 @@ export function createWicketRig(zPos: number, shadowTex: THREE.CanvasTexture): W
   );
   castOval.rotation.x = -Math.PI / 2;
   castOval.scale.set(1.9, 0.55, 1);
-  castOval.position.set(-0.62, 0.013, -0.18);
+  castOval.position.set(-0.4, 0.026, -0.18);
   group.add(castOval);
 
+  const dynamics = new WicketDynamics();
   const rig: WicketRig = {
+    dispose: () => dynamics.dispose(),
     group,
     stumps,
     bails,
@@ -155,6 +165,7 @@ export function createWicketRig(zPos: number, shadowTex: THREE.CanvasTexture): W
     bailMat,
     shattered: false,
     reset() {
+      dynamics.reset();
       rig.shattered = false;
       stumpMat.emissive.setHex(0x000000);
       stumpMat.emissiveIntensity = 0;
@@ -182,11 +193,11 @@ export function createWicketRig(zPos: number, shadowTex: THREE.CanvasTexture): W
       bailMat.emissive.setHex(0xff3b3b);
       bailMat.emissiveIntensity = 2.4;
 
-      const pushZ = Math.sign(impactVel.z || 1) * Math.max(4.8, Math.min(11.5, Math.abs(impactVel.z) * 0.36));
+      const pushZ = Math.sign(impactVel.z || 1) * Math.max(1.5, Math.min(5, Math.abs(impactVel.z) * 0.135));
       stumps.forEach((s, i) => {
         s.vel.set(
           (i - 1) * 2.0 + (Math.random() - 0.5) * 1.4,
-          2.4 + Math.random() * 1.8,
+          0.65 + Math.random() * 0.85,
           pushZ * (0.62 + Math.random() * 0.5),
         );
         s.angVel.set(8 + Math.random() * 9, (Math.random() - 0.5) * 8, (i - 1) * 7);
@@ -194,15 +205,17 @@ export function createWicketRig(zPos: number, shadowTex: THREE.CanvasTexture): W
       bails.forEach((b, i) => {
         b.vel.set(
           (i === 0 ? -1 : 1) * (2.9 + Math.random() * 1.5),
-          5.8 + Math.random() * 2.3,
+          2.8 + Math.random() * 1.8,
           pushZ * (0.95 + Math.random() * 0.6),
         );
         b.angVel.set(16 + Math.random() * 10, 12, (i === 0 ? -1 : 1) * 18);
       });
+      dynamics.launch([...stumps, ...bails]);
     },
     update(dt: number) {
       if (!rig.shattered) return;
-      const g = -11.5;
+      if (dynamics.step(dt)) return;
+      const g = -PITCH_CONSTANTS.GRAVITY;
       for (const s of stumps) {
         s.vel.y += g * dt;
         s.mesh.position.addScaledVector(s.vel, dt);
@@ -314,31 +327,26 @@ export function createCricketerRig(options: {
     jerseyBackMat.color.setHex(options.kitColor);
   }
 
-  // Soft grounding shadow + long crisp diagonal sunlight cast shadow (legible even on software WebGL!)
+  // Local ambient occlusion beneath the feet.
   const shadow = new THREE.Mesh(
-    new THREE.CircleGeometry(0.62, 16),
+    new THREE.CircleGeometry(0.46, 16),
     new THREE.MeshBasicMaterial({ map: shadowTex, transparent: true, opacity: 0.62, depthWrite: false }),
   );
   shadow.rotation.x = -Math.PI / 2;
-  shadow.position.y = 0.015;
+  shadow.position.y = 0.026;
   root.add(shadow);
-
-  const sunShadow = new THREE.Mesh(
-    new THREE.CircleGeometry(0.85, 18),
-    new THREE.MeshBasicMaterial({ map: shadowTex, transparent: true, opacity: 0.48, depthWrite: false }),
-  );
-  sunShadow.rotation.x = -Math.PI / 2;
-  sunShadow.rotation.z = 0.35;
-  sunShadow.scale.set(1.85, 0.62, 1);
-  sunShadow.position.set(-0.78, 0.014, -0.25);
-  root.add(sunShadow);
 
   // Articulated sculpted legs with true knee joints
   const buildLeg = (xOff: number) => {
     const hipPivot = new THREE.Group();
     hipPivot.position.set(xOff, 0.89, 0);
 
-    const thigh = new THREE.Mesh(new THREE.CylinderGeometry(0.108, 0.088, 0.46, 14), trouserMat);
+    const thigh = new THREE.Mesh(new THREE.LatheGeometry([
+      new THREE.Vector2(0.075,-0.245), new THREE.Vector2(0.091,-0.212),
+      new THREE.Vector2(0.098,-0.15), new THREE.Vector2(0.11,-0.04),
+      new THREE.Vector2(0.119,0.11), new THREE.Vector2(0.112,0.185),
+      new THREE.Vector2(0.097,0.22), new THREE.Vector2(0.04,0.26),
+    ],16), trouserMat);
     thigh.position.y = -0.22;
     thigh.castShadow = true;
     hipPivot.add(thigh);
@@ -350,7 +358,12 @@ export function createCricketerRig(options: {
     const kneeCap = new THREE.Mesh(new THREE.SphereGeometry(0.086, 12, 10), trouserMat);
     kneePivot.add(kneeCap);
 
-    const shin = new THREE.Mesh(new THREE.CylinderGeometry(0.082, 0.064, 0.43, 14), trouserMat);
+    const shin = new THREE.Mesh(new THREE.LatheGeometry([
+      new THREE.Vector2(.055,-.205),new THREE.Vector2(.068,-.191),
+      new THREE.Vector2(.066,-.158),new THREE.Vector2(.075,-.05),
+      new THREE.Vector2(.088,.055),new THREE.Vector2(.091,.119),
+      new THREE.Vector2(.079,.187),new THREE.Vector2(.074,.212),
+    ],14), trouserMat);
     shin.position.y = -0.21;
     shin.castShadow = true;
     kneePivot.add(shin);
@@ -358,10 +371,20 @@ export function createCricketerRig(options: {
     // Sculpted ribbed cricket batting pads for batters & wicketkeeper
     if (role === 'batter' || role === 'keeper') {
       const pad = new THREE.Mesh(new THREE.CylinderGeometry(0.105, 0.088, 0.50, 12, 1, false, -Math.PI * 0.55, Math.PI * 1.1), padMat);
-      pad.position.set(0, -0.17, 0.028);
+      pad.position.set(0, -0.146, 0.028);
       pad.castShadow = true;
       kneePivot.add(pad);
-      const kneeRoll = new THREE.Mesh(new THREE.BoxGeometry(0.195, 0.11, 0.105), padMat);
+      for (let i = -2; i <= 2; i++) {
+        const rib = new THREE.Mesh(new RoundedBoxGeometry(0.036, 0.33, 0.038, 2, 0.015), padMat);
+        rib.position.set(i * 0.036, -0.194, 0.127 - i * i * 0.008);
+        kneePivot.add(rib);
+      }
+      for (const y of [-0.12, -0.3]) {
+        const tape = new THREE.Mesh(new THREE.CylinderGeometry(0.095, 0.095, 0.033, 14), padMat);
+        tape.position.set(0, y, -0.012);
+        kneePivot.add(tape);
+      }
+      const kneeRoll = new THREE.Mesh(new RoundedBoxGeometry(0.195, 0.11, 0.105, 3, 0.036), padMat);
       kneeRoll.position.set(0, 0.02, 0.072);
       kneePivot.add(kneeRoll);
       const strap = new THREE.Mesh(new THREE.BoxGeometry(0.19, 0.024, 0.1), accentMat);
@@ -369,17 +392,20 @@ export function createCricketerRig(options: {
       kneePivot.add(strap);
     }
 
-    const shoe = new THREE.Mesh(new THREE.CapsuleGeometry(0.056, 0.16, 6, 10), shoeMat);
+    const ankle = new THREE.Group();
+    ankle.position.y = -0.396;
+    kneePivot.add(ankle);
+    const shoe = new THREE.Mesh(new THREE.CapsuleGeometry(0.057, 0.19, 6, 10), shoeMat);
     shoe.rotation.x = Math.PI / 2;
-    shoe.position.set(0, -0.415, 0.06);
+    shoe.position.set(0, 0.012, 0.081);
     shoe.castShadow = true;
-    kneePivot.add(shoe);
+    ankle.add(shoe);
 
     const cleatTrim = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.02, 0.24), accentMat);
-    cleatTrim.position.set(0, -0.455, 0.06);
-    kneePivot.add(cleatTrim);
+    cleatTrim.position.set(0, -0.035, 0.06);
+    ankle.add(cleatTrim);
 
-    return { hipPivot, kneePivot };
+    return { hipPivot, kneePivot, ankle };
   };
 
   const leftLeg = buildLeg(-0.12);
@@ -391,38 +417,37 @@ export function createCricketerRig(options: {
   body.add(leftLegPivot, rightLegPivot);
 
   // Sculpted athletic tapered torso (chest + waist)
-  const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.245, 0.185, 0.57, 16), torsoMat);
-  torso.scale.set(1.02, 1.0, 0.62);
-  torso.position.y = 1.185;
-  torso.castShadow = true;
-  body.add(torso);
-
-  // Curved jersey back print shell wrapped directly onto the tapered athletic back (no floating card!)
-  if (role !== 'umpire') {
-    const backPanel = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.249, 0.191, 0.50, 18, 1, true, Math.PI * 0.70, Math.PI * 0.60),
-      jerseyBackMat,
-    );
-    backPanel.scale.set(1.02, 1.0, 0.625);
-    backPanel.position.set(0, 1.195, 0);
-    body.add(backPanel);
+  const spine = new THREE.Bone();
+  spine.position.y = 0.89;
+  body.add(spine);
+  // The two foreground athletes have a deformable jersey. Use a compact
+  // mesh at the fielding distances where fabric folds are subpixel.
+  if (role !== 'batter') {
+    const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.245, 0.195, 0.61, 16), torsoMat);
+    torso.scale.z = 0.65;
+    torso.position.y = 1.175;
+    torso.castShadow = true;
+    body.add(torso);
+    const shoulders = new THREE.Mesh(new THREE.CapsuleGeometry(0.105, 0.30, 6, 12), torsoMat);
+    shoulders.rotation.z = Math.PI/2;
+    shoulders.scale.z = 0.82;
+    shoulders.position.y = 1.435;
+    body.add(shoulders);
+    if (role !== 'umpire') {
+      const print = new THREE.Mesh(new THREE.CylinderGeometry(0.248,0.2,0.52,16,1,true,Math.PI*0.7,Math.PI*0.6),jerseyBackMat);
+      print.scale.z = 0.66;
+      print.position.y = 1.19;
+      body.add(print);
+    }
   }
 
-  // Smooth rounded athletic shoulders (no boxy brick!) & crisp collar accent
-  const shoulders = new THREE.Mesh(new THREE.CapsuleGeometry(0.105, 0.30, 8, 14), torsoMat);
-  shoulders.rotation.z = Math.PI / 2;
-  shoulders.scale.set(1, 1, 0.72);
-  shoulders.position.set(0, 1.435, 0);
-  shoulders.castShadow = true;
-  body.add(shoulders);
-
-  const collar = new THREE.Mesh(new THREE.TorusGeometry(0.085, 0.02, 8, 16), accentMat);
+  const collar = new THREE.Mesh(new THREE.TorusGeometry(0.085, 0.014, 8, 24), accentMat);
   collar.rotation.x = Math.PI / 2;
-  collar.position.set(0, 1.495, 0.01);
+  collar.position.set(0, 1.52, 0.01);
   body.add(collar);
 
   const pelvis = new THREE.Mesh(new THREE.SphereGeometry(0.19, 16, 12), trouserMat);
-  pelvis.scale.set(1.08, 0.62, 0.68);
+  pelvis.scale.set(1.15, 0.68, 0.77);
   pelvis.position.y = 0.895;
   body.add(pelvis);
 
@@ -431,11 +456,39 @@ export function createCricketerRig(options: {
   neck.position.y = 1.54;
   body.add(neck);
 
+  const headPivot = new THREE.Group();
+  headPivot.position.y = 1.54;
+  body.add(headPivot);
+  const hair = new THREE.Mesh(new THREE.SphereGeometry(0.13,18,12, 0, Math.PI, 0, 2.5),
+    new THREE.MeshStandardMaterial({color:0x211d1b,roughness:0.95}));
+  hair.position.set(0,1.663,-0.012);
+  hair.rotation.y = Math.PI;
+  hair.scale.set(1,1.16,1.01);
   const head = new THREE.Mesh(new THREE.SphereGeometry(0.132, 20, 16), skinMat);
+  // Taper the jaw and shape the brow, cheekbones and chin in local space.
+  const cranium=head.geometry.getAttribute('position');
+  for(let i=0;i<cranium.count;i++) {
+    const x=cranium.getX(i),y=cranium.getY(i),z=cranium.getZ(i);
+    const lower=THREE.MathUtils.smoothstep(-y,.025,.128);
+    cranium.setXYZ(i,x*(1-.21*lower),y,z+.037*lower+.006*Math.exp(-((y+.033)**2)/.00034));
+  }
+  head.geometry.computeVertexNormals();
   head.position.y = 1.665;
   head.scale.set(0.95, 1.06, 1.0);
   head.castShadow = true;
-  body.add(head);
+  body.add(head,hair);
+  const nose=new THREE.Mesh(new THREE.SphereGeometry(.016,10,8),skinMat);
+  nose.scale.set(.89,1.69,1);
+  nose.position.set(0,1.641,.131);
+  body.add(nose);
+  if(role!=='batter') {
+    for(const sign of [-1,1]){
+      const ear=new THREE.Mesh(new THREE.SphereGeometry(.02,8,6),skinMat);
+      ear.scale.set(.72,1.62,1);
+      ear.position.set(.122*sign,1.642,.002);
+      body.add(ear);
+    }
+  }
 
   // Realistic eyebrows, eyes, nose shadow, and stubble decal
   const faceMat = new THREE.MeshBasicMaterial({
@@ -452,10 +505,35 @@ export function createCricketerRig(options: {
   if (role === 'batter') {
     // Sculpted glossy international helmet with visor & metallic chin grille
     const helmet = new THREE.Mesh(
-      new THREE.SphereGeometry(0.156, 20, 14, 0, Math.PI * 2, 0, Math.PI * 0.68),
+      new THREE.SphereGeometry(0.151, 36, 22, 0, Math.PI * 2, 0, Math.PI * 0.49),
       helmetMat,
     );
-    helmet.position.y = 1.68;
+    helmet.position.y = 1.696;
+    const nape = new THREE.Mesh(new THREE.CylinderGeometry(0.151, 0.144, 0.131, 32, 1, true, 1.18, Math.PI * 2 - 2.36), helmetMat);
+    nape.position.y = 1.638;
+    body.add(nape);
+    const band = new THREE.Mesh(new THREE.CylinderGeometry(0.152, 0.15, 0.013, 36), accentMat);
+    band.position.y = 1.703;
+    body.add(band);
+    for (const sign of [-1, 1]) {
+      const guard = new THREE.Mesh(new RoundedBoxGeometry(0.03, 0.135, 0.127, 3, 0.015), helmetMat);
+      guard.position.set(sign * 0.135, 1.637, 0.015);
+      body.add(guard);
+      const fastener = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.014, 16), metalMat);
+      fastener.rotation.z = Math.PI / 2;
+      fastener.position.set(sign * 0.15, 1.637, 0.02);
+      body.add(fastener);
+      for (let j=0;j<3;j++) {
+        const vent = new THREE.Mesh(new THREE.SphereGeometry(0.012, 10, 6), metalMat);
+        vent.scale.set(0.7,0.36,1.55);
+        vent.position.set(sign * 0.119,1.776, (j-1)*0.043);
+        body.add(vent);
+      }
+      const rail = new THREE.Mesh(new THREE.CylinderGeometry(0.004, 0.004, 0.15, 8), metalMat);
+      rail.rotation.x = -0.95;
+      rail.position.set(sign*0.13,1.601,0.092);
+      body.add(rail);
+    }
     helmet.castShadow = true;
     body.add(helmet);
 
@@ -464,17 +542,17 @@ export function createCricketerRig(options: {
     earGuard.position.set(0, 1.615, -0.02);
     body.add(earGuard);
 
-    const peak = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.024, 0.17), helmetMat);
-    peak.position.set(0, 1.645, 0.145);
+    const peak = new THREE.Mesh(new RoundedBoxGeometry(0.244, 0.016, 0.165, 3, 0.008), helmetMat);
+    peak.position.set(0, 1.703, 0.145);
     peak.rotation.x = 0.18;
     body.add(peak);
 
-    const grille = new THREE.Mesh(new THREE.TorusGeometry(0.128, 0.009, 6, 16, Math.PI), metalMat);
+    const grille = new THREE.Mesh(new THREE.TorusGeometry(0.128, 0.005, 6, 16, Math.PI), metalMat);
     grille.position.set(0, 1.57, 0.115);
     grille.rotation.x = Math.PI * 0.42;
     body.add(grille);
 
-    const bar2 = new THREE.Mesh(new THREE.TorusGeometry(0.124, 0.007, 6, 16, Math.PI), metalMat);
+    const bar2 = new THREE.Mesh(new THREE.TorusGeometry(0.13, 0.005, 6, 16, Math.PI), metalMat);
     bar2.position.set(0, 1.60, 0.125);
     bar2.rotation.x = Math.PI * 0.48;
     body.add(bar2);
@@ -503,16 +581,26 @@ export function createCricketerRig(options: {
   }
 
   // Articulated Arms with real Elbow joints
+  // Keep the neck and eyes independent of the shoulder turn.
+  for (const child of body.children.slice(body.children.indexOf(head))) {
+    child.position.y -= headPivot.position.y;
+    headPivot.add(child);
+  }
   const buildArm = (xOff: number) => {
     const shoulderPivot = new THREE.Group();
     shoulderPivot.position.set(xOff, 1.425, 0);
 
-    const sleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.072, 0.062, 0.26, 12), torsoMat);
+    const sleeve = new THREE.Mesh(new THREE.LatheGeometry([
+      new THREE.Vector2(0.071,-0.13), new THREE.Vector2(0.076,-0.08),
+      new THREE.Vector2(0.084,0.022), new THREE.Vector2(0.093,0.1),
+      new THREE.Vector2(0.087,0.149), new THREE.Vector2(0.06,0.184),
+      new THREE.Vector2(0.001,0.197),
+    ],18), torsoMat);
     sleeve.position.y = -0.12;
     sleeve.castShadow = true;
     shoulderPivot.add(sleeve);
 
-    const sleeveBand = new THREE.Mesh(new THREE.CylinderGeometry(0.064, 0.064, 0.028, 12), accentMat);
+    const sleeveBand = new THREE.Mesh(new THREE.CylinderGeometry(0.074, 0.074, 0.018, 12), accentMat);
     sleeveBand.position.y = -0.235;
     shoulderPivot.add(sleeveBand);
 
@@ -535,12 +623,26 @@ export function createCricketerRig(options: {
     hand.scale.set(0.95, 1.15, 0.85);
     hand.position.y = -0.27;
     elbowPivot.add(hand);
+    if (role === 'batter') {
+      hand.scale.set(1.22, 1.22, 1.1);
+      const cuff = new THREE.Mesh(new THREE.CylinderGeometry(0.059, 0.064, 0.065, 16), gloveMat);
+      cuff.position.y = -0.205;
+      elbowPivot.add(cuff);
+      const trim = new THREE.Mesh(new THREE.CylinderGeometry(0.062, 0.064, 0.016, 16), accentMat);
+      trim.position.y = -0.218;
+      elbowPivot.add(trim);
+      for (let j = 0; j < 4; j++) {
+        const finger = new THREE.Mesh(new RoundedBoxGeometry(0.027, 0.083, 0.04, 2, 0.011), gloveMat);
+        finger.position.set((j-1.5)*0.029, -0.28, 0.045);
+        elbowPivot.add(finger);
+      }
+    }
 
     return { shoulderPivot, elbowPivot };
   };
 
-  const leftArm = buildArm(-0.265);
-  const rightArm = buildArm(0.265);
+  const leftArm = buildArm(-0.231);
+  const rightArm = buildArm(0.231);
   const leftArmPivot = leftArm.shoulderPivot;
   const rightArmPivot = rightArm.shoulderPivot;
   const leftElbowPivot = leftArm.elbowPivot;
@@ -548,6 +650,22 @@ export function createCricketerRig(options: {
   body.add(leftArmPivot, rightArmPivot);
 
   // Default realistic athletic ready pose for wicketkeeper (deep crouch, gloves together!)
+  for (const child of [...body.children]) {
+    if (child === pelvis || child === leftLegPivot || child === rightLegPivot || child === spine) continue;
+    child.position.y -= spine.position.y;
+    spine.add(child);
+  }
+  if (role === 'batter') {
+    torsoMat.map = shirtTexture();
+    trouserMat.map = torsoMat.map;
+    trouserMat.bumpMap = torsoMat.map;
+    trouserMat.bumpScale=.0008;
+    padMat.bumpMap=torsoMat.map;
+    padMat.bumpScale=.0006;
+    torsoMat.bumpMap = torsoMat.map;
+    torsoMat.bumpScale = 0.001;
+    tailoredShirt(body,spine,torsoMat,jerseyBackMat,accentMat);
+  }
   if (role === 'keeper') {
     body.position.y = -0.28;
     body.rotation.x = 0.42;
@@ -582,26 +700,32 @@ export function createCricketerRig(options: {
       roughness: 0.36,
       metalness: 0.06,
     });
-    const gripMat = new THREE.MeshStandardMaterial({ color: options.accentColor, roughness: 0.85, metalness: 0.0 });
+    const gripMat = accentMat;
 
     const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.020, 0.30, 10), gripMat);
     handle.position.y = -0.12;
     handle.castShadow = true;
     batPivot.add(handle);
 
-    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.118, 0.58, 0.048), bladeMat);
-    blade.position.y = -0.55;
+    const blade = new THREE.Mesh(willowBlade(), bladeMat);
     blade.castShadow = true;
+    blade.receiveShadow = true;
     batPivot.add(blade);
-
-    const spine = new THREE.Mesh(new THREE.BoxGeometry(0.046, 0.54, 0.026), bladeMat);
-    spine.position.set(0, -0.55, -0.026);
-    batPivot.add(spine);
-
-    rightElbowPivot.add(batPivot);
+    const tape=new THREE.Mesh(new THREE.CylinderGeometry(.022,.022,.03,18),gloveMat);
+    tape.position.y=-.237;
+    batPivot.add(tape);
+    const ribbed=new THREE.InstancedMesh(new THREE.TorusGeometry(.019,.0016,5,16),gripMat,26);
+    const ring=new THREE.Matrix4();
+    for(let i=0;i<26;i++) ribbed.setMatrixAt(i,ring.makeRotationX(Math.PI/2).setPosition(0,.022-i*.0095,0));
+    batPivot.add(ribbed);
+    if (batPivot) body.add(batPivot);
   }
 
+  let lastKit = '';
   const applyKit: CricketerRig['applyKit'] = (kit) => {
+    const key = kit.primaryCss + kit.backName + kit.jerseyNumber;
+    if (lastKit === key) return;
+    lastKit = key;
     torsoMat.color.setHex(kit.primaryColor);
     accentMat.color.setHex(kit.secondaryColor);
     trouserMat.color.setHex(kit.trouserColor);
@@ -623,7 +747,7 @@ export function createCricketerRig(options: {
 
   return {
     root,
-    body,
+    body, spine, headPivot,
     leftArmPivot,
     rightArmPivot,
     leftElbowPivot,
@@ -632,6 +756,8 @@ export function createCricketerRig(options: {
     rightLegPivot,
     leftKneePivot,
     rightKneePivot,
+    leftAnkle: leftLeg.ankle,
+    rightAnkle: rightLeg.ankle,
     batPivot,
     torsoMat,
     jerseyBackMat,
@@ -642,4 +768,36 @@ export function createCricketerRig(options: {
     skinMat,
     applyKit,
   };
+}
+
+// Cross sections from the shoulder to the toe. A flat playing face,
+// rolled edges and a cambered back distribute wood behind the sweet spot.
+function willowBlade() {
+  const pos:number[]=[], uv:number[]=[], idx:number[]=[];
+  const sections=[
+    [.243,.019,.018],[.27,.047,.023],[.292,.053,.027],
+    [.46,.054,.036],[.626,.054,.046],[.76,.054,.039],
+    [.822,.053,.025],[.836,.048,.02],[.84,.04,.018],
+  ];
+  const ring=[[-.92,.021],[-.55,.022],[0,.022],[.55,.022],[.92,.021],
+    [1,.015],[1,-.009],[.92,-.014],[.53,-.61],[.12,-.96],
+    [0,-1],[-.12,-.96],[-.53,-.61],[-.92,-.014],[-1,-.009],[-1,.015]];
+  const n=ring.length;
+  sections.forEach(([y,width,depth],j)=>{
+    ring.forEach(([x,z],i)=>{
+      const back=z<-.1;
+      pos.push(x*width,-y,back?z*depth:z);
+      uv.push((1+(back?-x:x))/2,1-(y-.243)/.597);
+      const a=j*n+i,b=j*n+(i+1)%n;
+      if(j) idx.push(a-n,a,b,b,b-n,a-n);
+    });
+  });
+  const last=(sections.length-1)*n;
+  for(let i=1;i<n-1;i++) idx.push(0,i,i+1,last,last+i+1,last+i);
+  const geo=new THREE.BufferGeometry();
+  geo.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));
+  geo.setAttribute('uv',new THREE.Float32BufferAttribute(uv,2));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  return geo;
 }

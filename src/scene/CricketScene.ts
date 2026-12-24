@@ -1,13 +1,18 @@
+import { adjudicate, runsOffBat, winningPenalty, type Prediction } from '../game/umpire';
+import { projectedShadows } from './shadows';
+import { callDelivery } from '../game/commentary';
+import { fieldFromIds, lookupShot } from '../game/tactics';
 import * as THREE from 'three';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { bowlingClip, gatherBall, poseBatter, runBetweenWickets } from './motion';
+import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
 import {
+  PHYSICS_STEP, sprintDistance, struckBall,
   checkStumpsCollision,
   classifyCricketShotName,
   computeBatBallImpact,
   createInitialBallState,
   evaluateBallInField,
   getDeliveryLengthLabel,
-  isWideDelivery,
   predictDeliveryTrajectory,
   stepBallPhysics,
   type DeliveryLengthLabel,
@@ -51,7 +56,7 @@ interface PooledParticle {
 }
 
 const MAX_PARTICLES = 120;
-const TRAIL_POINTS = 56;
+const TRAIL_POINTS = 8;
 
 // Pre-allocated scratch helpers (zero GC inside animation loop)
 const _vec3A = new THREE.Vector3();
@@ -77,9 +82,12 @@ export class CricketSceneEngine {
   private batter!: CricketerRig;
   private nonStriker!: CricketerRig;
   private umpire!: CricketerRig;
+  private deliveryClip!: ReturnType<typeof bowlingClip>;
+  private lastFootstep = 0;
   private bowler!: CricketerRig;
   private fielders: { cfg: FielderConfig; rig: CricketerRig; x: number; z: number }[] = [];
   private activeBatterRating = { power: 1.05, timingBonus: 0.015 };
+  private afterRun: MatchState | null = null;
   private lastBoardLabel = '';
 
   private ballMesh!: THREE.Mesh;
@@ -101,9 +109,25 @@ export class CricketSceneEngine {
   private isMultiplayer = false;
   private deliveryPhase: 'aiming' | 'runup' | 'in_flight' | 'shot_flight' | 'outcome' = 'aiming';
 
+  private commentary = true;
+  private scoreboard?: MatchState;
+  private atRelease?: MatchState;
+  private preset?: string;
+  private played?: ShotInput;
+  private prediction!: Prediction;
+  private signal?: 'wide' | 'noBall' | 'out';
   private activePlan: DeliveryPlan | null = null;
   private ballSim: BallSimState | null = null;
   private pendingOutcome: DeliveryOutcome | null = null;
+  private queuedShot: ShotInput | null = null;
+  private flightEnd = 0;
+  private intercept = { x: 0, y: 0, z: 0 };
+  private accumulator = 0;
+  private contactVelocity = { x: 0, y: 0, z: 0 };
+  private quality: 'auto' | 'low' | 'high' = 'auto';
+  private frameMean = 0.016;
+  private sampleTime = 0;
+  private readonly reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
   private predictedIdealTime = 0.56;
   private predictedIdealPos: Vec3 = { x: 0, y: 0.72, z: PITCH_CONSTANTS.BATTER_STANCE_Z };
   private deliveryFlightElapsed = 0;
@@ -156,10 +180,11 @@ export class CricketSceneEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 0.87;
+    this.renderer.toneMappingExposure = 0.82;
+
     this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
 
     const w = Math.max(320, container.clientWidth || window.innerWidth);
     const h = Math.max(240, container.clientHeight || window.innerHeight);
@@ -172,19 +197,23 @@ export class CricketSceneEngine {
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x8ec8f6);
-    this.scene.fog = new THREE.FogExp2(0xb6dcf8, 0.0019);
+    this.scene.fog = new THREE.FogExp2(0x9ba4bd, 0.0032);
 
     this.camera = new THREE.PerspectiveCamera(44, w / h, 0.25, 420);
     this.camera.position.set(34, 18, 42);
     this.camera.lookAt(0, 2, 0);
 
-    // Mandatory studio/environment reflection map for PBR materials on every device
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    pmrem.dispose();
-
     this.setupLighting();
     this.buildWorld();
+    new HDRLoader().load('/materials/venice_sunset_1k.hdr',env=>{
+      if (this.disposed) { env.dispose(); return; }
+      env.mapping = THREE.EquirectangularReflectionMapping;
+      this.scene.environment = env;
+      this.scene.environmentIntensity = .43;
+      this.scene.environmentRotation.y = 1.18;
+
+    });
+    this.updateCamera(5);
 
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.camera);
@@ -208,32 +237,32 @@ export class CricketSceneEngine {
 
   private setupLighting(): void {
     // Crisp clear sky dome vs lush emerald turf bounce fill (matches Dream Cricket daylight punch)
-    const hemi = new THREE.HemisphereLight(0xb0daff, 0x265e14, 0.68);
+    const hemi = new THREE.HemisphereLight(0xa6c8ff, 0x77634f, 1.05);
     hemi.position.set(0, 60, 0);
     this.scene.add(hemi);
 
     // Bright crisp broadcast sunlight key (single shadow caster)
-    const sun = new THREE.DirectionalLight(0xfff1cf, 2.05);
-    sun.position.set(44, 42, 24);
+    const sun = new THREE.DirectionalLight(0xffd7ac, 2.42);
+    sun.position.set(-38, 31, -26);
     if (!this.isSoftwareGl) {
       sun.castShadow = true;
-      sun.shadow.mapSize.width = 1024;
-      sun.shadow.mapSize.height = 1024;
+      sun.shadow.mapSize.width = 2048;
+      sun.shadow.mapSize.height = 2048;
       sun.shadow.camera.near = 10;
       sun.shadow.camera.far = 160;
-      const d = 46;
+      const d = 16;
       sun.shadow.camera.left = -d;
       sun.shadow.camera.right = d;
       sun.shadow.camera.top = d;
       sun.shadow.camera.bottom = -d;
       sun.shadow.bias = -0.0005;
-      sun.shadow.normalBias = 0.03;
+      sun.shadow.normalBias = 0.012;
     }
     this.scene.add(sun);
 
     // Cool sky rim light separating jerseys sharply from stadium bowl
-    const rim = new THREE.DirectionalLight(0x7cc4ff, 0.72);
-    rim.position.set(-34, 26, -42);
+    const rim = new THREE.DirectionalLight(0xb5d6ff, 0.82);
+    rim.position.set(24, 37, 42);
     this.scene.add(rim);
   }
 
@@ -319,8 +348,9 @@ export class CricketSceneEngine {
       maxAnisotropy: maxAniso,
       shadowTex,
     });
-    this.bowler.root.position.set(0.32, 0, -14.2);
+    this.bowler.root.position.set(0.65, 0, -14.7);
     this.scene.add(this.bowler.root);
+    this.deliveryClip = bowlingClip(this.bowler);
 
     // Fielders & Wicketkeeper in bowling team's authentic kit
     this.fielders = STANDARD_FIELD.map((cfg, idx) => {
@@ -345,20 +375,28 @@ export class CricketSceneEngine {
       return { cfg, rig, x: cfg.baseX, z: cfg.baseZ };
     });
 
+    this.shadowPass=projectedShadows(this.scene,[this.batter,this.bowler,this.nonStriker,this.umpire,...this.fielders.map(f=>f.rig)],shadowTex);
     // Glossy white limited-overs international cricket ball with raised crimson seam
     const ballTex = createWhiteCricketBallTexture(maxAniso);
     const ballMat = new THREE.MeshPhysicalMaterial({
-      map: ballTex.map,
+      map: ballTex.map, emissive:0x403e34,
       bumpMap: ballTex.bumpMap,
-      bumpScale: 0.008,
+      bumpScale: 0.0007,
       color: 0xffffff,
       roughness: 0.22,
       metalness: 0.04,
       clearcoat: 0.78,
       clearcoatRoughness: 0.14,
     });
-    this.ballMesh = new THREE.Mesh(new THREE.SphereGeometry(0.068, 20, 16), ballMat);
+    this.ballMesh = new THREE.Mesh(new THREE.SphereGeometry(PITCH_CONSTANTS.BALL_RADIUS, 32, 24), ballMat);
     this.ballMesh.castShadow = true;
+    const seam = new THREE.MeshStandardMaterial({color:0x932b25,roughness:.65});
+    for (const offset of [-.003,0,.003]) {
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(Math.sqrt(.036**2-offset**2),.00065,5,64),seam);
+      ring.rotation.x = Math.PI / 2;
+      ring.position.y = offset;
+      this.ballMesh.add(ring);
+    }
     this.ballMesh.position.set(0.32, 1.4, -14.2);
     this.scene.add(this.ballMesh);
 
@@ -434,7 +472,7 @@ export class CricketSceneEngine {
     const trailMat = new THREE.LineBasicMaterial({
       color: 0xffecd1,
       transparent: true,
-      opacity: 0.72,
+      opacity: 0.36,
     });
     this.trailLine = new THREE.Line(trailGeo, trailMat);
     this.trailLine.frustumCulled = false;
@@ -488,6 +526,7 @@ export class CricketSceneEngine {
   }
 
   private pushTrailPoint(pos: Vec3): void {
+    if (this.reducedMotion) return;
     if (this.trailCount < TRAIL_POINTS) {
       const i = this.trailCount * 3;
       this.trailPositions[i] = pos.x;
@@ -503,26 +542,21 @@ export class CricketSceneEngine {
     }
     const attr = this.trailLine.geometry.getAttribute('position') as THREE.BufferAttribute;
     attr.needsUpdate = true;
-    this.trailLine.geometry.setDrawRange(0, this.trailCount);
+    // Limit the visible streak in world space at low frame rates.
+    let start=this.trailCount-1;
+    while(start>0) {
+      const i=3*(start-1);
+      if (Math.hypot(this.trailPositions[i]-pos.x,this.trailPositions[i+1]-pos.y,this.trailPositions[i+2]-pos.z)>1.6) break;
+      start--;
+    }
+    this.trailLine.geometry.setDrawRange(start,this.trailCount-start);
   }
 
-  private resetBatterStance(): void {
-    const baseX = -0.46 + this.activeCreaseOffsetX;
-    this.batter.root.position.set(baseX, 0, PITCH_CONSTANTS.BATTER_STANCE_Z);
-    this.batter.root.rotation.set(0, Math.PI * 0.80, 0);
-    this.batter.body.position.y = -0.06;
-    this.batter.body.rotation.set(0.18, 0, 0);
-    this.batter.leftArmPivot.rotation.set(-0.52, 0, 0.28);
-    this.batter.rightArmPivot.rotation.set(-0.62, 0, -0.22);
-    this.batter.leftElbowPivot.rotation.set(-0.65, 0, 0);
-    this.batter.rightElbowPivot.rotation.set(-0.58, 0, 0);
-    if (this.batter.batPivot) {
-      this.batter.batPivot.rotation.set(0.32, 0, 0.14);
-    }
-    this.batter.leftLegPivot.rotation.set(-0.22, 0, -0.06);
-    this.batter.rightLegPivot.rotation.set(0.12, 0, 0.06);
-    this.batter.leftKneePivot.rotation.set(0.28, 0, 0);
-    this.batter.rightKneePivot.rotation.set(0.24, 0, 0);
+  private resetBatterStance() {
+    poseBatter(this.batter, 0, -1, this.predictedIdealPos, 0, false, true, this.activeCreaseOffsetX, false);
+    poseBatter(this.nonStriker, 0, -1, this.predictedIdealPos, 0, false, true, 0, false);
+    this.nonStriker.root.position.set(-1.1, 0, -8.6);
+    this.nonStriker.root.rotation.y = 0.72;
   }
 
   private resetFielders(): void {
@@ -531,6 +565,15 @@ export class CricketSceneEngine {
       f.z = f.cfg.baseZ;
       f.rig.root.position.set(f.x, 0, f.z);
       f.rig.root.lookAt(0, 0, PITCH_CONSTANTS.BATTER_STANCE_Z);
+      f.rig.body.position.y = 0;
+      f.rig.body.rotation.x = 0;
+      f.rig.spine.rotation.set(0,0,0);
+      f.rig.headPivot.rotation.set(0,0,0);
+      f.rig.leftElbowPivot.rotation.set(-.24,0,0);
+      f.rig.rightElbowPivot.rotation.set(-.24,0,0);
+      f.rig.leftAnkle.rotation.set(0,0,0);
+      f.rig.rightAnkle.rotation.set(0,0,0);
+      f.rig.leftKneePivot.rotation.x = f.rig.rightKneePivot.rotation.x = 0;
       f.rig.leftLegPivot.rotation.set(0, 0, 0);
       f.rig.rightLegPivot.rotation.set(0, 0, 0);
       f.rig.leftArmPivot.rotation.set(0, 0, 0);
@@ -540,8 +583,28 @@ export class CricketSceneEngine {
 
   // --- Public Control API for React UI ---
 
+  setShotPreset(id: string | null) { this.preset = lookupShot(id)?.id; }
+  setCommentary(enabled: boolean) { this.commentary = enabled; }
+  setField(ids?: string[]) {
+    if (this.deliveryPhase !== 'aiming') return;
+    const cfg = fieldFromIds(ids);
+    this.fielders.forEach((f,i) => { f.cfg = cfg[i]; });
+    this.resetFielders();
+  }
+
   unlockAudio(): void {
     this.audio.unlock();
+  }
+
+  setVolume(value: number) {
+    this.audio.setVolume(value);
+  }
+
+  setQuality(quality: 'auto' | 'low' | 'high') {
+    this.quality = quality;
+    const cap = quality === 'low' ? 0.8 : quality === 'high' ? 2 : this.isSoftwareGl ? 0.75 : 1.35;
+    this.renderer.setPixelRatio(Math.min(devicePixelRatio, cap));
+    this.renderer.shadowMap.enabled = !this.isSoftwareGl && quality !== 'low';
   }
 
   setMuted(muted: boolean): void {
@@ -549,7 +612,7 @@ export class CricketSceneEngine {
   }
 
   setAppMode(mode: 'title' | 'playing' | 'paused' | 'gameover'): void {
-    const enteringPlay = this.appMode !== 'playing' && mode === 'playing';
+    const enteringPlay = this.appMode !== 'paused' && this.appMode !== 'playing' && mode === 'playing';
     this.appMode = mode;
     if (mode === 'playing') {
       this.lastTimeMs = performance.now();
@@ -561,11 +624,11 @@ export class CricketSceneEngine {
 
   snapCameraToRole(): void {
     if (this.playerRole === 'bowling') {
-      this.camPosTarget.set(0.45, 3.0, -16.2);
-      this.camLookTarget.set(0, 0.85, 8.8);
+      this.camPosTarget.set(1.18, 5.2, -22.8);
+      this.camLookTarget.set(0, 0.55, 1.6);
     } else {
-      this.camPosTarget.set(-0.35, 2.25, 13.5);
-      this.camLookTarget.set(0.04, 0.92, -6.5);
+      this.camPosTarget.set(-0.08, 3.12, 16.65);
+      this.camLookTarget.set(0, 0.17, 1.6);
     }
     this.camera.position.copy(this.camPosTarget);
     this.camLookCurrent.copy(this.camLookTarget);
@@ -582,7 +645,7 @@ export class CricketSceneEngine {
   }
 
   setBattingControls(aimDeg: number, loft: boolean, footwork: FootworkType, creaseOffsetX = 0): void {
-    this.activeAimDeg = Math.max(-85, Math.min(85, aimDeg));
+    this.activeAimDeg = Math.max(-155, Math.min(155, aimDeg));
     this.activeLoft = loft;
     this.activeFootwork = footwork;
     this.activeCreaseOffsetX = Math.max(-0.35, Math.min(0.35, creaseOffsetX));
@@ -597,7 +660,7 @@ export class CricketSceneEngine {
   }
 
   setBowlerTarget(x: number, z: number): void {
-    this.bowlerTargetX = Math.max(-0.95, Math.min(0.95, x));
+    this.bowlerTargetX = Math.max(-1.25, Math.min(1.25, x));
     this.bowlerTargetZ = Math.max(-2.5, Math.min(8.3, z));
     this.pitchMarker.position.set(this.bowlerTargetX, 0.045, this.bowlerTargetZ);
     const lengthLabel = getDeliveryLengthLabel(this.bowlerTargetZ);
@@ -614,6 +677,7 @@ export class CricketSceneEngine {
   }
 
   updateScoreboard(match: MatchState): void {
+    this.scoreboard = match;
     const inn = match.currentInnings;
     const batTeam = getTeam(inn.battingTeamCode);
     const bowlTeam = getTeam(inn.bowlingTeamCode);
@@ -647,9 +711,15 @@ export class CricketSceneEngine {
     if (boardLabel !== this.lastBoardLabel) {
       this.lastBoardLabel = boardLabel;
       this.stadium.updateMatchupBoards(boardLabel);
+      this.stadium.supporters.select(batTeam,bowlTeam);
     }
 
-    // Apply authentic team kits + real player surname & number onto the 3D jerseys!
+    // Keep the athletes in their original kits until they have crossed.
+    if (this.deliveryPhase === 'outcome' && this.pendingOutcome?.kind === 'run') {
+      this.afterRun = match;
+      return;
+    }
+    this.afterRun = null;
     this.batter.applyKit({
       primaryColor: batTeam.primaryColor,
       secondaryColor: batTeam.secondaryColor,
@@ -683,8 +753,11 @@ export class CricketSceneEngine {
       backName: bowlerProfile.backName,
       jerseyNumber: bowlerProfile.jerseyNumber,
     });
+    const available = bowlTeam.players.filter(player => player.id !== bowlerProfile.id);
+    const keeper = available.find(player => player.role === 'WK') ?? available[0];
+    const xi = [keeper, ...available.filter(player => player !== keeper)];
     this.fielders.forEach((f, idx) => {
-      const fp = bowlTeam.players[idx % bowlTeam.players.length];
+      const fp = xi[idx];
       f.rig.applyKit({
         primaryColor: bowlTeam.primaryColor,
         secondaryColor: bowlTeam.secondaryColor,
@@ -701,27 +774,45 @@ export class CricketSceneEngine {
 
   prepareNextBall(): void {
     this.deliveryPhase = 'aiming';
+    this.stadium.announce(this.scoreboard?.currentInnings.freeHit && this.appMode!=='title'?'FREE HIT':'');
+    if (this.afterRun) this.updateScoreboard(this.afterRun);
     this.activePlan = null;
     this.ballSim = null;
+    this.played = undefined;
+    this.signal = undefined;
     this.pendingOutcome = null;
+    this.shotFlightElapsed = 0;
+    this.queuedShot = null;
+    this.accumulator = 0;
     this.interceptFielderId = null;
     this.swingTriggeredThisBall = false;
     this.swingAnimTimer = 0;
     this.celebrationType = 'none';
     this.celebrationTimer = 0;
+    this.umpire.leftElbowPivot.rotation.set(0,0,0);
+    this.umpire.rightElbowPivot.rotation.set(0,0,0);
+    this.umpire.leftArmPivot.rotation.set(0,0,0);
+    this.umpire.rightArmPivot.rotation.set(0,0,0);
+    this.deliveryClip.reset();
+    this.bowler.leftLegPivot.rotation.x = this.bowler.rightLegPivot.rotation.x = 0;
+    this.bowler.leftKneePivot.rotation.x = this.bowler.rightKneePivot.rotation.x = 0;
+    this.bowler.spine.rotation.set(0,0,0);
+    this.bowler.spine.position.y=.89;
+    this.bowler.leftAnkle.rotation.x=this.bowler.rightAnkle.rotation.x=0;
     this.strikerWicket.reset();
     this.bowlerWicket.reset();
     this.resetBatterStance();
     this.resetFielders();
     this.resetTrail();
-    this.bowler.root.position.set(0.32, 0, -14.2);
+    this.bowler.root.position.set(0.65, 0, -14.7);
+    if (this.playerRole === 'bowling') this.setBowlerTarget(this.bowlerTargetX, this.bowlerTargetZ);
     this.bowler.root.rotation.set(0, 0, 0);
     this.bowler.leftArmPivot.rotation.set(0, 0, 0);
     this.bowler.rightArmPivot.rotation.set(0, 0, 0);
     this.bowler.leftElbowPivot.rotation.set(-0.25, 0, 0);
     this.bowler.rightElbowPivot.rotation.set(-0.25, 0, 0);
-    this.nonStriker.root.position.set(-0.62, 0, -8.5);
-    this.ballMesh.position.set(0.32, 1.38, -14.0);
+    this.nonStriker.root.position.set(-1.32, 0, -8.5);
+    this.bowler.rightElbowPivot.localToWorld(this.ballMesh.position.set(0, -0.315, 0.015));
     this.callbacks.onPhaseChange('aiming');
     this.callbacks.onTimingUpdate(0, false);
   }
@@ -730,16 +821,27 @@ export class CricketSceneEngine {
    * Starts bowler run-up and launches the given delivery plan.
    */
   startDelivery(plan: DeliveryPlan): void {
+    const locked=this.scoreboard?.currentInnings.fieldLock;
+    if(locked) plan={...plan,field:locked};
+    this.setField(plan.field);
+    this.atRelease = this.scoreboard;
+    this.played = undefined;
     this.activePlan = plan;
     this.deliveryPhase = 'runup';
     this.runupElapsed = 0;
+    this.lastFootstep = 0;
+    this.deliveryClip.play();
     this.deliveryFlightElapsed = 0;
     this.swingTriggeredThisBall = false;
     this.pendingOutcome = null;
+    this.shotFlightElapsed = 0;
+    this.queuedShot = null;
+    this.accumulator = 0;
     this.interceptFielderId = null;
     this.resetTrail();
 
-    const pred = predictDeliveryTrajectory(plan);
+    const pred = this.prediction = predictDeliveryTrajectory(plan);
+    this.contactVelocity = pred.contactVelocity;
     this.predictedIdealTime = pred.idealContactTime;
     this.predictedIdealPos = pred.idealContactPos;
 
@@ -760,181 +862,96 @@ export class CricketSceneEngine {
     this.callbacks.onPhaseChange('runup');
   }
 
-  /**
-   * Player swings bat during in_flight phase (or dry practice swing otherwise).
-   */
+  // Give the downswing 100 ms of lead. Only commit contact when the ball
+  // crosses the bat plane, never at an early keypress in mid-pitch.
   triggerBatterSwing(): void {
     this.audio.unlock();
-    if (this.swingTriggeredThisBall) return;
+    if (this.deliveryFlightElapsed > this.predictedIdealTime || this.swingTriggeredThisBall || this.deliveryPhase !== 'in_flight') return;
     this.swingTriggeredThisBall = true;
-    this.swingAnimTimer = 0.48;
-    this.swingSideAngle = this.activeAimDeg;
-    this.swingLoft = this.activeLoft;
-
-    if (this.deliveryPhase !== 'in_flight' || !this.ballSim || !this.activePlan) {
-      this.audio.playWhoosh();
-      return;
-    }
-
-    const rawOffset = this.deliveryFlightElapsed - this.predictedIdealTime;
-    const timingOffsetMs = Math.round(rawOffset * 1000);
-    // Apply real batter timing rating slightly toward ideal contact
-    const adjustedOffset =
-      Math.sign(rawOffset) * Math.max(0, Math.abs(rawOffset) - this.activeBatterRating.timingBonus);
-    const shot: ShotInput = {
-      aimAngleDeg: this.activeAimDeg,
-      loft: this.activeLoft,
-      footwork: this.activeFootwork,
-      swingTimeOffsetSec: adjustedOffset,
+    const delta = this.deliveryFlightElapsed + 0.1 - this.predictedIdealTime;
+    this.queuedShot = {
+      shotId: this.preset,
+      aimAngleDeg: this.activeAimDeg, loft: this.activeLoft, footwork: this.activeFootwork,
       creaseOffsetX: this.activeCreaseOffsetX,
+      swingTimeOffsetSec: Math.sign(delta) * Math.max(0, Math.abs(delta) - this.activeBatterRating.timingBonus),
     };
-    const shotName = classifyCricketShotName(this.activeAimDeg, this.activeFootwork, this.activeLoft);
-
-    if (this.isMultiplayer && this.callbacks.onBatSwingMultiplayer) {
-      this.callbacks.onBatSwingMultiplayer(shot, { ...this.ballSim.pos });
-      this.audio.playWhoosh();
-      return;
-    }
-
-    const impact = computeBatBallImpact(this.ballSim.vel, shot);
-    if (impact.timing === 'miss') {
-      this.audio.playWhoosh();
-      return;
-    }
-
-    // Apply real player batting power multiplier
-    const powerScale = this.activeBatterRating.power;
-    impact.exitVel.x *= powerScale;
-    impact.exitVel.y *= Math.min(1.08, powerScale);
-    impact.exitVel.z *= powerScale;
-
-    // Sweet spot impact juice!
-    this.ballSim.hitBat = true;
-    this.ballSim.vel = { ...impact.exitVel };
-    this.ballSim.bounceCount = 0;
-    this.audio.playBatHit(impact.sweetSpotQuality);
-
-    if (impact.timing === 'perfect') {
-      this.hitstopTimer = 0.055;
-      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.48);
-      this.spawnParticles(this.ballSim.pos, 18, 0xf8e5a0, 5.5, 0.055, 0.45);
-    } else if (impact.timing === 'good') {
-      this.hitstopTimer = 0.025;
-      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.24);
-      this.spawnParticles(this.ballSim.pos, 9, 0xf5f3ec, 3.8, 0.045, 0.35);
-    } else {
-      this.spawnParticles(this.ballSim.pos, 6, 0xded4bc, 3.0, 0.04, 0.3);
-    }
-
-    const evaluated = evaluateBallInField(
-      { ...this.ballSim.pos },
-      impact.exitVel,
-      impact.timing,
-      STANDARD_FIELD,
-      shot.aimAngleDeg,
-    );
-    this.pendingOutcome = {
-      ...evaluated.outcome,
-      shotName,
-      timingOffsetMs,
-      deliverySpeedKph: this.activePlan.speedKph,
-      deliveryType: this.activePlan.type,
-    };
-    this.interceptFielderId = evaluated.interceptFielderId;
-    this.deliveryPhase = 'shot_flight';
-    this.shotFlightElapsed = 0;
-    this.callbacks.onPhaseChange('shot_flight');
+    if (this.preset!=='leave') this.audio.playWhoosh();
   }
 
-  /**
-   * Called in multiplayer when the server authoritatively resolves a delivery.
-   */
-  applyAuthoritativeResolution(
-    exitVel: Vec3 | null,
-    hitOrigin: Vec3 | null,
-    outcome: DeliveryOutcome,
-    shot: ShotInput | null,
-  ): void {
-    if (exitVel && hitOrigin) {
-      if (!this.ballSim) {
-        this.ballSim = {
-          pos: { ...hitOrigin },
-          vel: { ...exitVel },
-          spin: { x: 0, y: 0, z: 0 },
-          bounced: false,
-          bounceCount: 0,
-          bouncePoint: null,
-          hitBat: true,
-          hitStumps: false,
-          crossedBoundary: false,
-          maxHeight: hitOrigin.y,
-          trail: [{ ...hitOrigin }],
-        };
-      } else {
-        this.ballSim.pos = { ...hitOrigin };
-        this.ballSim.vel = { ...exitVel };
-        this.ballSim.hitBat = true;
-        this.ballSim.bounceCount = 0;
-      }
-      this.swingAnimTimer = 0.48;
-      this.swingSideAngle = shot?.aimAngleDeg ?? 0;
-      this.swingLoft = shot?.loft ?? false;
-      this.audio.playBatHit(outcome.timing === 'perfect' ? 1 : 0.65);
-      this.spawnParticles(hitOrigin, 14, 0xf8e5a0, 5.0, 0.05, 0.4);
-      this.pendingOutcome = outcome;
-      this.deliveryPhase = 'shot_flight';
-      this.shotFlightElapsed = 0;
-      this.callbacks.onPhaseChange('shot_flight');
-    } else if (outcome.kind === 'bowled') {
-      this.strikerWicket.shatter(new THREE.Vector3(0, 1, 22));
-      this.audio.playStumpRattle();
-      this.audio.playCrowdRoar('wicket');
-      this.cameraTrauma = 0.72;
-      this.spawnParticles({ x: 0, y: 0.4, z: PITCH_CONSTANTS.HALF_LENGTH }, 22, 0xe6cfa0, 5.5, 0.06, 0.7);
-      this.crowdCheer = 1.0;
-      this.finishOutcome(outcome, shot);
-    } else {
-      this.finishOutcome(outcome, shot);
-    }
-  }
-
-  /**
-   * Apply AI batting swing automatically when player is bowling in solo mode.
-   */
   applyAiShot(shot: ShotInput): void {
+    this.queuedShot = shot;
+    this.activeCreaseOffsetX = shot.creaseOffsetX ?? 0;
     this.swingTriggeredThisBall = true;
-    this.swingAnimTimer = 0.48;
+  }
+
+  private resolveContact(shot: ShotInput) {
+    this.queuedShot = null;
+    if (!this.activePlan) return;
+    this.swingAnimTimer = 0.58;
+    this.played = shot;
     this.swingSideAngle = shot.aimAngleDeg;
     this.swingLoft = shot.loft;
-
-    if (!this.ballSim) return;
-    const impact = computeBatBallImpact(this.ballSim.vel, shot);
-    if (impact.timing === 'miss') {
-      this.audio.playWhoosh();
+    this.activeFootwork = shot.footwork;
+    if (this.isMultiplayer) {
+      this.callbacks.onBatSwingMultiplayer?.(shot, this.predictedIdealPos);
       return;
     }
+    const impact = computeBatBallImpact(this.contactVelocity, shot, this.predictedIdealPos, this.activeBatterRating.power);
+    if (impact.timing === 'miss') return;
+    const evaluated = this.beginShot(this.predictedIdealPos, impact.exitVel, impact.timing, shot);
+    this.pendingOutcome = adjudicate(this.activePlan,this.prediction,this.atRelease?.currentInnings,{
+      ...evaluated.outcome,
+      shotName: lookupShot(shot.shotId)?.name ?? classifyCricketShotName(shot.aimAngleDeg, shot.footwork, shot.loft),
+      timingOffsetMs: Math.round(shot.swingTimeOffsetSec * 1000),
+      deliverySpeedKph: this.activePlan.speedKph,
+      deliveryType: this.activePlan.type,
+    },shot.creaseOffsetX);
+  }
 
-    this.ballSim.hitBat = true;
-    this.ballSim.vel = { ...impact.exitVel };
-    this.ballSim.bounceCount = 0;
-    this.audio.playBatHit(impact.sweetSpotQuality);
-    this.spawnParticles(this.ballSim.pos, 10, 0xf8e5a0, 4.0, 0.048, 0.35);
-
-    const evaluated = evaluateBallInField(
-      { ...this.ballSim.pos },
-      impact.exitVel,
-      impact.timing,
-      STANDARD_FIELD,
-      shot.aimAngleDeg,
-    );
-    this.pendingOutcome = evaluated.outcome;
-    this.interceptFielderId = evaluated.interceptFielderId;
-    this.deliveryPhase = 'shot_flight';
+  private beginShot(origin: Vec3, velocity: Vec3, timing: NonNullable<DeliveryOutcome['timing']>, shot: ShotInput) {
+    const result = evaluateBallInField(origin, velocity, timing, this.fielders.map(f=>f.cfg), shot.aimAngleDeg);
+    // The keeper may already have shuffled to the line of the delivery.
+    // Preserve that step as the starting point of the chase animation.
+    this.keeperStep=this.fielders[0].rig.root.position.x-this.fielders[0].cfg.baseX;
+    this.ballSim = struckBall(origin, velocity);
+    this.interceptFielderId = result.interceptFielderId;
+    this.intercept = result.finalPos;
+    this.flightEnd = result.duration;
     this.shotFlightElapsed = 0;
+    this.accumulator = 0;
+    this.swingAnimTimer = 0.58;
+    this.played = shot;
+    this.swingSideAngle = shot.aimAngleDeg;
+    this.swingLoft = shot.loft;
+    this.audio.playBatHit(timing === 'perfect' ? 1 : 0.62);
+    this.cameraTrauma = timing === 'perfect' ? 0.34 : 0.16;
+    this.hitstopTimer = timing === 'perfect' ? 0.03 : 0;
+    this.spawnParticles(origin, 7, 0xe6d7ac, 2.2, 0.012, 0.19);
+    this.resetTrail();
+    this.deliveryPhase = 'shot_flight';
     this.callbacks.onPhaseChange('shot_flight');
+    return result;
+  }
+
+  applyAuthoritativeResolution(exitVel: Vec3 | null, hitOrigin: Vec3 | null, outcome: DeliveryOutcome, shot: ShotInput | null) {
+    if (exitVel && hitOrigin && shot) {
+      this.beginShot(hitOrigin, exitVel, outcome.timing ?? 'good', shot);
+      this.pendingOutcome = outcome;
+      return;
+    }
+    if (outcome.kind === 'bowled' && !this.strikerWicket.shattered) {
+      this.strikerWicket.shatter(new THREE.Vector3(0, 1, 22));
+      this.audio.playStumpRattle();
+    }
+    this.finishOutcome(outcome, shot);
   }
 
   private finishOutcome(outcome: DeliveryOutcome, shot: ShotInput | null): void {
+    this.stadium.announce(outcome.noBall?'NO BALL':outcome.kind==='wide'?'WIDE':
+      outcome.isWicket?'WICKET':outcome.kind==='six'?'SIX':outcome.kind==='four'?'FOUR':'');
+    this.signal = outcome.noBall?'noBall':outcome.kind==='wide'?'wide':outcome.isWicket?'out':undefined;
+    if(this.signal && this.signal!=='out') this.crowdCheer=.24;
+    this.resetTrail();
     this.deliveryPhase = 'outcome';
     this.outcomeElapsed = 0;
     if (outcome.kind === 'six') {
@@ -973,7 +990,12 @@ export class CricketSceneEngine {
       this.crowdCheer = 0.45;
     }
     this.callbacks.onPhaseChange('outcome');
-    this.callbacks.onDeliveryResolved(outcome, shot);
+    const result = {
+      deliveryType: this.activePlan?.type, deliverySpeedKph: this.activePlan?.speedKph,
+      shotName: lookupShot((shot ?? this.played)?.shotId)?.name, ...outcome,
+    };
+    result.commentary = this.commentary ? callDelivery(this.atRelease,result) : '';
+    this.callbacks.onDeliveryResolved(result, shot ?? this.played ?? null);
   }
 
   private handleResize(): void {
@@ -991,7 +1013,18 @@ export class CricketSceneEngine {
       const now = performance.now();
       const rawDt = (now - this.lastTimeMs) / 1000;
       this.lastTimeMs = now;
-      const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
+      const dt = Math.min(Math.max(rawDt, 0.001), 0.1);
+      if (this.quality === 'auto' && !this.isSoftwareGl && !document.hidden) {
+        this.frameMean += (dt - this.frameMean) * 0.04;
+        this.sampleTime += dt;
+        if (this.sampleTime > 2) {
+          this.sampleTime = 0;
+          const ratio = this.renderer.getPixelRatio();
+          const change = this.frameMean > 0.023 ? -0.12 : this.frameMean < 0.0175 ? 0.05 : 0;
+          const next = THREE.MathUtils.clamp(ratio + change, 0.72, Math.min(devicePixelRatio, 1.35));
+          if (next !== ratio) this.renderer.setPixelRatio(next);
+        }
+      }
 
       if (this.appMode !== 'paused') {
         this.update(dt);
@@ -1025,12 +1058,12 @@ export class CricketSceneEngine {
           this.frameId = window.setTimeout(poll, 5);
         } else {
           if (sync) gl.deleteSync(sync);
-          this.frameId = window.setTimeout(cb, 80);
+          this.frameId = window.setTimeout(cb, 8);
         }
       };
       this.frameId = window.setTimeout(poll, 5);
     } else {
-      this.frameId = window.setTimeout(cb, 80);
+      this.frameId = window.setTimeout(cb, 8);
     }
   }
 
@@ -1040,7 +1073,7 @@ export class CricketSceneEngine {
     // Decay cheer & camera trauma even during hitstop
     this.crowdCheer = Math.max(0, this.crowdCheer - dt * 0.28);
     this.cameraTrauma = Math.max(0, this.cameraTrauma - dt * 1.9);
-    this.stadium.updateCrowdCheer(this.elapsedSec, this.crowdCheer);
+    this.stadium.updateCrowdCheer(this.reducedMotion ? 0 : this.elapsedSec, this.reducedMotion ? 0 : this.crowdCheer);
 
     // Hitstop freeze for crisp heavy shot feedback
     if (this.hitstopTimer > 0) {
@@ -1063,6 +1096,24 @@ export class CricketSceneEngine {
 
     // Animate bat swing arc
     this.updateBatterAnimation(dt);
+    if (this.deliveryPhase !== 'shot_flight' && this.deliveryPhase !== 'outcome') {
+      const keeper = this.fielders[0].rig;
+      const gather = this.deliveryPhase === 'in_flight'
+        ? THREE.MathUtils.smoothstep(this.deliveryFlightElapsed, this.predictedIdealTime - 0.1, this.predictedIdealTime + 0.15) : 0;
+      const readLine=this.deliveryPhase==='in_flight'
+        ? THREE.MathUtils.smoothstep(this.deliveryFlightElapsed,this.predictedIdealTime*.45,this.predictedIdealTime+.15):0;
+      const across=THREE.MathUtils.clamp(this.predictedIdealPos.x-.25,-1.15,1.15);
+      keeper.root.position.x=.25+readLine*across;
+      keeper.spine.rotation.z=-.18*across*readLine;
+      keeper.headPivot.rotation.y=-.22*across*readLine;
+      keeper.body.position.y = -0.19 + gather * 0.11;
+      keeper.leftAnkle.rotation.x=keeper.rightAnkle.rotation.x=-.66+gather*.19;
+      keeper.spine.rotation.x = 0.41 - gather * 0.22;
+      keeper.leftLegPivot.rotation.x = keeper.rightLegPivot.rotation.x = -0.66 + gather * 0.19;
+      keeper.leftKneePivot.rotation.x = keeper.rightKneePivot.rotation.x = 1.32 - gather * 0.38;
+      keeper.leftArmPivot.rotation.set(-0.48 - gather * 0.28,0,0.27);
+      keeper.rightArmPivot.rotation.set(-0.48 - gather * 0.28,0,-0.27);
+    }
 
     // Toggle aim indicators based on phase & role
     const showMarker =
@@ -1080,7 +1131,18 @@ export class CricketSceneEngine {
       (this.deliveryPhase === 'aiming' || this.deliveryPhase === 'runup' || this.deliveryPhase === 'in_flight');
 
     // Sync ball shadow position on ground
-    this.ballShadow.position.set(this.ballMesh.position.x, 0.032, this.ballMesh.position.z);
+    // The keeper is behind the batter camera. Keep the close foreground
+    // clear when looking over the striker's shoulder.
+    this.fielders[0].rig.root.visible = this.cameraPreset !== 'batter' &&
+      !(this.playerRole === 'batting' && this.cameraPreset === 'auto' && this.deliveryPhase !== 'shot_flight');
+    this.ballMesh.visible = this.ballShadow.visible = this.appMode !== 'title';
+    this.shadowPass(this.renderer.shadowMap.enabled);
+    const ball = this.ballMesh;
+    const minRadius = ball.position.distanceTo(this.camera.position) * Math.tan(this.camera.fov*Math.PI/360) * 4 / this.renderer.domElement.height;
+    ball.scale.setScalar(THREE.MathUtils.clamp(minRadius/PITCH_CONSTANTS.BALL_RADIUS,1,2.7));
+    const altitude = Math.max(0,ball.position.y - .055);
+    this.ballShadow.position.set(ball.position.x+.24*altitude,0.029,ball.position.z+.16*altitude);
+    (this.ballShadow.material as THREE.MeshBasicMaterial).opacity = .72/(1 + altitude*.8);
     const sScale = Math.max(0.4, 1.1 - this.ballMesh.position.y * 0.08);
     this.ballShadow.scale.set(sScale, sScale, 1);
 
@@ -1090,31 +1152,36 @@ export class CricketSceneEngine {
   private updatePlaySimulation(dt: number): void {
     if (this.deliveryPhase === 'runup' && this.activePlan) {
       this.runupElapsed += dt;
-      const runDur = 1.05;
+      const runDur = 1.05 + Math.max(0,130 - this.activePlan.speedKph) * 0.005;
       const t = Math.min(1, this.runupElapsed / runDur);
       const z = THREE.MathUtils.lerp(-14.6, PITCH_CONSTANTS.BOWLER_RELEASE_Z, t);
       // Authentic gather leap just before crease release
       const gatherHop = t > 0.72 && t < 0.98 ? Math.sin(((t - 0.72) / 0.26) * Math.PI) * 0.28 : 0;
-      this.bowler.root.position.set(0.32, gatherHop, z);
-
-      // Authentic run-up stride & windmill bowling arm
-      const stride = Math.sin(this.runupElapsed * 18);
-      this.bowler.leftLegPivot.rotation.x = stride * 0.72;
-      this.bowler.rightLegPivot.rotation.x = -stride * 0.72;
-      if (t < 0.68) {
-        this.bowler.rightArmPivot.rotation.x = stride * -0.5;
-        this.bowler.leftArmPivot.rotation.x = stride * 0.5;
-      } else {
-        const armP = (t - 0.68) / 0.32;
-        this.bowler.rightArmPivot.rotation.x = -Math.PI * 1.52 * armP;
-        this.bowler.leftArmPivot.rotation.x = -0.9 * armP;
+      this.bowler.root.position.set(0.65 - 0.56 * THREE.MathUtils.smoothstep(t, 0.48, 1), gatherHop, z - 0.10);
+      this.deliveryClip.sample(t * 1.05);
+      const gather = Math.sin(Math.PI * THREE.MathUtils.smoothstep(t, .6, 1));
+      this.bowler.spine.rotation.y = gather * (this.activePlan.speedKph < 100 ? -.64 : -.34);
+      this.bowler.headPivot.rotation.y = -this.bowler.spine.rotation.y;
+      this.bowler.leftAnkle.rotation.x = -(this.bowler.leftLegPivot.rotation.x + this.bowler.leftKneePivot.rotation.x) * .8;
+      this.bowler.rightAnkle.rotation.x = -this.bowler.rightKneePivot.rotation.x * .52;
+      const step = t > 0.94 ? 5 : Math.min(4, Math.floor(t / 0.172));
+      if (step > this.lastFootstep) {
+        this.audio.footstep(z);
+        this.lastFootstep = step;
       }
 
       // Non-striker backs up gently as bowler loads up
       this.nonStriker.root.position.z = -8.5 + t * 1.15;
 
       // Ball stays in bowler's hand until release
-      this.ballMesh.position.set(0.38, 1.3 + gatherHop + t * 0.72, z + 0.18);
+      // Match the release pose to the shared flight origin over the last
+      // part of the delivery stride. Keep the pivoting foot grounded.
+      const extend=THREE.MathUtils.smoothstep(t,.9,1);
+      const lift=extend*(PITCH_CONSTANTS.BOWLER_RELEASE_Y-1.99);
+      const advance=extend*(.121+(this.activePlan.frontFootOverstep ? .28 : 0));
+      this.bowler.spine.position.y=.89+lift;
+      this.bowler.root.position.z+=advance;
+      this.bowler.rightElbowPivot.localToWorld(this.ballMesh.position.set(0,-.315,.015));
 
       if (t >= 1) {
         // Release delivery & broadcast speed gun!
@@ -1128,6 +1195,15 @@ export class CricketSceneEngine {
           getDeliveryLengthLabel(this.activePlan.targetZ),
         );
         this.callbacks.onPhaseChange('in_flight');
+        const penalty=winningPenalty(this.activePlan,this.prediction,this.atRelease);
+        if(penalty) {
+          this.queuedShot=null;
+          this.swingTriggeredThisBall=true;
+          if(!this.isMultiplayer) this.finishOutcome(penalty,null);
+          else if(this.playerRole==='batting') {
+            this.callbacks.onBatSwingMultiplayer?.({aimAngleDeg:0,loft:false,footwork:'back',swingTimeOffsetSec:1},this.predictedIdealPos);
+          }
+        }
       }
       return;
     }
@@ -1135,15 +1211,21 @@ export class CricketSceneEngine {
     if (this.deliveryPhase === 'in_flight' && this.ballSim && this.activePlan) {
       // Sub-step physics for exact bounce & stump detection
       const prevBounces = this.ballSim.bounceCount;
-      const steps = 3;
-      const subDt = dt / steps;
+      this.accumulator += dt;
       let bowled = false;
-
-      for (let s = 0; s < steps; s++) {
+      if (this.ballSim.hitStumps || this.ballSim.pos.z > PITCH_CONSTANTS.HALF_LENGTH + 3.8) return;
+      while (this.accumulator >= PHYSICS_STEP) {
+        this.accumulator -= PHYSICS_STEP;
         const prevPos = { ...this.ballSim.pos };
-        stepBallPhysics(this.ballSim, subDt);
-        this.deliveryFlightElapsed += subDt;
-
+        stepBallPhysics(this.ballSim, PHYSICS_STEP);
+        this.deliveryFlightElapsed += PHYSICS_STEP;
+        if (this.queuedShot && this.deliveryFlightElapsed >= this.predictedIdealTime) {
+          this.resolveContact(this.queuedShot);
+          if (this.ballSim.hitBat) {
+            this.syncBallMesh(0);
+            return;
+          }
+        }
         if (checkStumpsCollision(prevPos, this.ballSim.pos) && !this.ballSim.hitBat) {
           bowled = true;
           this.ballSim.hitStumps = true;
@@ -1160,8 +1242,8 @@ export class CricketSceneEngine {
       this.pushTrailPoint(this.ballSim.pos);
 
       // Update timing gauge for UI
-      const prog = Math.max(0, Math.min(1, this.deliveryFlightElapsed / Math.max(0.2, this.predictedIdealTime)));
-      const inWindow = Math.abs(this.deliveryFlightElapsed - this.predictedIdealTime) <= 0.13;
+      const prog = Math.max(0, Math.min(1, 0.82 + (this.deliveryFlightElapsed + 0.1 - this.predictedIdealTime) / 0.7));
+      const inWindow = Math.abs(this.deliveryFlightElapsed + 0.1 - this.predictedIdealTime) <= 0.055;
       this.callbacks.onTimingUpdate(prog, inWindow);
 
       if (bowled) {
@@ -1170,62 +1252,31 @@ export class CricketSceneEngine {
         this.cameraTrauma = 0.78;
         this.hitstopTimer = 0.045;
         this.spawnParticles({ x: 0, y: 0.42, z: PITCH_CONSTANTS.HALF_LENGTH }, 24, 0xe6cfa0, 5.8, 0.06, 0.75);
-        if (!this.isMultiplayer) {
-          this.finishOutcome(
-            {
-              kind: 'bowled',
-              runs: 0,
-              isExtra: false,
-              isWicket: true,
-              timing: 'miss',
-              distanceMeters: 0,
-              exitSpeedKph: 0,
-              shotAngleDeg: 0,
-              commentary: 'BOWLED! Timber shattered!',
-            },
-            null,
-          );
-        }
-        return;
       }
-
-      // Past striker stumps -> keeper collects (dot or wide)
-      if (this.ballSim.pos.z > PITCH_CONSTANTS.HALF_LENGTH + 3.8 && !this.isMultiplayer) {
-        const isWide = isWideDelivery(this.predictedIdealPos);
-        this.finishOutcome(
-          isWide
-            ? {
-                kind: 'wide',
-                runs: 1,
-                isExtra: true,
-                isWicket: false,
-                timing: null,
-                distanceMeters: 0,
-                exitSpeedKph: 0,
-                shotAngleDeg: 0,
-                commentary: 'Wide ball! Extra run added.',
-              }
-            : {
-                kind: 'dot',
-                runs: 0,
-                isExtra: false,
-                isWicket: false,
-                timing: 'miss',
-                distanceMeters: 0,
-                exitSpeedKph: 0,
-                shotAngleDeg: 0,
-                commentary: 'Beaten! Safe through to the keeper.',
-              },
-          null,
-        );
+      const collected = this.ballSim.pos.z > PITCH_CONSTANTS.HALF_LENGTH + 3.8;
+      if (bowled || collected) {
+        const offset=this.played?.creaseOffsetX ?? (this.playerRole==='batting'?this.activeCreaseOffsetX:0);
+        if (!this.isMultiplayer) {
+          this.finishOutcome(adjudicate(this.activePlan,this.prediction,this.atRelease?.currentInnings,undefined,offset),null);
+        } else if (this.playerRole==='batting' && !this.swingTriggeredThisBall) {
+          // Send a deliberate non-contact input so a leave still carries
+          // the batter's guard to the same wide check used for a shot.
+          this.swingTriggeredThisBall=true;
+          this.callbacks.onBatSwingMultiplayer?.({shotId:'leave',aimAngleDeg:0,loft:false,footwork:'back',
+            swingTimeOffsetSec:1,creaseOffsetX:offset},this.predictedIdealPos);
+        }
       }
       return;
     }
 
     if (this.deliveryPhase === 'shot_flight' && this.ballSim) {
-      this.shotFlightElapsed += dt;
+      this.accumulator += dt;
       const prevBounces = this.ballSim.bounceCount;
-      stepBallPhysics(this.ballSim, dt);
+      while (this.accumulator >= PHYSICS_STEP && this.shotFlightElapsed < this.flightEnd) {
+        this.accumulator -= PHYSICS_STEP;
+        this.shotFlightElapsed += PHYSICS_STEP;
+        stepBallPhysics(this.ballSim, PHYSICS_STEP);
+      }
       if (this.ballSim.bounceCount > prevBounces) {
         this.audio.playPitchBounce(0.45);
         this.spawnParticles(this.ballSim.pos, 6, 0x5c8f47, 2.0, 0.05, 0.45);
@@ -1234,18 +1285,9 @@ export class CricketSceneEngine {
       this.pushTrailPoint(this.ballSim.pos);
 
       // Animate nearest fielder chasing the ball across the outfield
-      this.updateFieldersChase(dt);
+      this.updateFieldersChase();
 
-      const radialDist = Math.hypot(this.ballSim.pos.x, this.ballSim.pos.z);
-      const speed = Math.hypot(this.ballSim.vel.x, this.ballSim.vel.z);
-
-      const done =
-        radialDist >= PITCH_CONSTANTS.BOUNDARY_RADIUS + 4.5 ||
-        (this.shotFlightElapsed > 0.65 && speed < 1.2) ||
-        this.shotFlightElapsed > 3.6 ||
-        (this.pendingOutcome?.kind === 'caught' && this.shotFlightElapsed > 1.35);
-
-      if (done && this.pendingOutcome) {
+      if (this.shotFlightElapsed >= this.flightEnd && this.pendingOutcome) {
         this.finishOutcome(this.pendingOutcome, null);
       }
       return;
@@ -1253,116 +1295,163 @@ export class CricketSceneEngine {
 
     if (this.deliveryPhase === 'outcome') {
       this.outcomeElapsed += dt;
+      if (this.interceptFielderId && this.intercept.y>1.83) {
+        const r=this.fielders.find(f=>f.cfg.id===this.interceptFielderId)?.rig;
+        if(r) {
+          const lift=Math.min(.54,this.intercept.y-1.83);
+          r.root.position.y=Math.max(0,lift-4.905*this.outcomeElapsed**2);
+          this.ballMesh.position.y=this.intercept.y-lift+r.root.position.y;
+        }
+      }
     }
   }
 
   private syncBallMesh(dt: number): void {
     if (!this.ballSim) return;
-    this.ballMesh.position.set(this.ballSim.pos.x, Math.max(0.068, this.ballSim.pos.y), this.ballSim.pos.z);
-    // Spin visual seam rotation
-    this.ballMesh.rotation.x += (this.ballSim.vel.z * 0.6 + 8) * dt;
-    this.ballMesh.rotation.y += (this.ballSim.spin.y * 0.14) * dt;
+    const {pos,spin} = this.ballSim;
+    const pitch = Math.abs(pos.x) < 1.53 && Math.abs(pos.z)<11.8;
+    this.ballMesh.position.set(pos.x, pos.y + (pitch ? .022 : 0),pos.z);
+    const omega = this.spinAxis.set(spin.x,spin.y,spin.z);
+    const speed = omega.length();
+    if (speed > .001) this.ballMesh.rotateOnWorldAxis(omega.normalize(), speed*dt);
+  }
+  private shadowPass!: ReturnType<typeof projectedShadows>;
+  private spinAxis = new THREE.Vector3();
+
+  private raisePose=new THREE.Quaternion();
+  private armAxis=new THREE.Vector3(1,0,0);
+  private handPosition=new THREE.Vector3();
+  private keeperStep=0;
+  private updateFieldersChase(): void {
+    if (!this.ballSim) return;
+    const target = this.intercept;
+    for (const f of this.fielders) {
+      const dx = target.x - f.cfg.baseX;
+      const dz = target.z - f.cfg.baseZ;
+      const dist = Math.hypot(dx, dz);
+      if (dist < 0.01 || (f.cfg.id !== this.interceptFielderId && dist > 25)) continue;
+      const path = Math.min(Math.max(0, dist - 0.52), sprintDistance(f.cfg.speed, this.shotFlightElapsed));
+      const settle=1-THREE.MathUtils.smoothstep(this.shotFlightElapsed,0,.32);
+      f.x = f.cfg.baseX + dx * path / dist + (f.cfg.id==='wk'?this.keeperStep*settle:0);
+      f.z = f.cfg.baseZ + dz * path / dist;
+      const rig = f.rig;
+      rig.root.position.set(f.x, 0, f.z);
+      rig.root.lookAt(target.x, 0, target.z);
+      const stride = Math.sin(path * 2.45);
+      const gather = f.cfg.id === this.interceptFielderId
+        ? THREE.MathUtils.smoothstep(this.shotFlightElapsed, this.flightEnd - 0.33, this.flightEnd) : 0;
+      rig.leftLegPivot.rotation.x = stride * 0.58 * (1 - gather);
+      rig.rightLegPivot.rotation.x = -rig.leftLegPivot.rotation.x;
+      rig.leftKneePivot.rotation.x = Math.max(0, stride) * 0.7;
+      rig.rightKneePivot.rotation.x = Math.max(0, -stride) * 0.7;
+      rig.leftArmPivot.rotation.x = -rig.leftLegPivot.rotation.x;
+      rig.rightArmPivot.rotation.x = rig.leftLegPivot.rotation.x;
+      rig.body.position.y = Math.abs(stride)*.045;
+      rig.spine.rotation.x = .18;
+      if(gather) gatherBall(rig,target,this.flightEnd-this.shotFlightElapsed);
+    }
   }
 
-  private updateFieldersChase(dt: number): void {
-    if (!this.ballSim) return;
-    const bx = this.ballSim.pos.x;
-    const bz = this.ballSim.pos.z;
-
-    let closestIdx = 0;
-    let closestD = Infinity;
-    this.fielders.forEach((f, i) => {
-      const d = Math.hypot(f.x - bx, f.z - bz);
-      if (f.cfg.id === this.interceptFielderId || d < closestD) {
-        if (f.cfg.id === this.interceptFielderId) {
-          closestIdx = i;
-          closestD = -1;
-        } else if (closestD >= 0) {
-          closestIdx = i;
-          closestD = d;
+  private updateBatterAnimation(dt: number) {
+    const title = this.appMode === 'title';
+    const time = this.reducedMotion && title ? 0 : this.elapsedSec;
+    const preContact = this.queuedShot && this.deliveryPhase === 'in_flight' ? Math.min(0, this.deliveryFlightElapsed - this.predictedIdealTime) : -1;
+    const phase = this.swingAnimTimer > 0 ? 0.58 - this.swingAnimTimer : preContact;
+    poseBatter(this.batter, time, phase, this.predictedIdealPos, this.queuedShot?.aimAngleDeg ?? this.swingSideAngle,
+      this.queuedShot?.loft ?? this.swingLoft, (this.queuedShot?.footwork ?? this.activeFootwork) === 'front',
+      title ? 0 : this.activeCreaseOffsetX, title, this.queuedShot?.shotId ?? this.played?.shotId);
+    this.swingAnimTimer = Math.max(0, this.swingAnimTimer - dt);
+    if (title) return;
+    if (this.deliveryPhase !== 'shot_flight' && this.deliveryPhase !== 'outcome') {
+      const ready = this.deliveryPhase === 'in_flight' ? 1 : this.deliveryPhase === 'runup' ? Math.min(1,this.runupElapsed) : 0;
+      for (let i=1;i<this.fielders.length;i++) {
+        const f = this.fielders[i];
+        const r = f.rig;
+        const proximity = Math.max(0,1-Math.hypot(f.x,f.z-8.65)/35);
+        const flex = .16 + .025*Math.sin(time*2+i*7) + proximity*(.17+.29*ready);
+        r.body.position.y = .846*(Math.cos(flex)-1);
+        r.spine.rotation.x = flex*.56;
+        r.leftLegPivot.rotation.set(-flex,0,-.09);
+        r.rightLegPivot.rotation.set(-flex,0,.09);
+        r.leftKneePivot.rotation.x = r.rightKneePivot.rotation.x = 2*flex;
+        r.leftAnkle.rotation.x = r.rightAnkle.rotation.x = -flex;
+        r.leftArmPivot.rotation.set(-flex*.4,0,-.18);
+        r.rightArmPivot.rotation.set(-flex*.4,0,.18);
+        r.headPivot.rotation.x = -flex*.52;
+        r.headPivot.rotation.y = .09*Math.sin(time+i)*(1-ready);
+      }
+      this.nonStriker.headPivot.rotation.y = -.64+.46*ready;
+      this.nonStriker.spine.rotation.x = .14+.01*Math.sin(time*2)+ready*.06;
+      this.umpire.headPivot.rotation.x = .045*Math.sin(time*1.9) + .13*ready;
+    }
+    const runningTime = this.shotFlightElapsed + (this.deliveryPhase === 'outcome' ? this.outcomeElapsed : 0) - 0.4;
+    if (runningTime > 0 && this.pendingOutcome?.kind === 'run') {
+      runBetweenWickets(this.batter,true,runningTime,runsOffBat(this.pendingOutcome));
+      runBetweenWickets(this.nonStriker,false,runningTime,runsOffBat(this.pendingOutcome));
+    }
+    if (this.deliveryPhase === 'in_flight') {
+      const follow = THREE.MathUtils.smoothstep(this.deliveryFlightElapsed, 0, 0.42);
+      this.bowler.root.position.z = -8.829 + (this.activePlan?.frontFootOverstep ? .28 : 0) + 1.5 * follow;
+      this.bowler.spine.position.y = .89 + (1-follow)*(PITCH_CONSTANTS.BOWLER_RELEASE_Y-1.99);
+      this.bowler.rightArmPivot.rotation.x = Math.PI + follow * 3.62;
+      this.bowler.leftKneePivot.rotation.x = 0.21 * (1 - follow);
+      this.bowler.rightKneePivot.rotation.x = 1.04 * (1 - follow);
+      this.bowler.spine.rotation.x = Math.sin(follow * Math.PI) * 0.55;
+      this.bowler.leftAnkle.rotation.x=0;
+      this.bowler.rightAnkle.rotation.x=-this.bowler.rightKneePivot.rotation.x*.52;
+      this.bowler.leftLegPivot.rotation.x = -0.39 * Math.sin(follow * Math.PI);
+      this.bowler.rightLegPivot.rotation.x = -this.bowler.leftLegPivot.rotation.x;
+    }
+    if(this.deliveryPhase==='outcome' && this.pendingOutcome?.kind==='caught' && this.interceptFielderId) {
+      const catcher=this.fielders.find(f=>f.cfg.id===this.interceptFielderId)?.rig;
+      if(catcher) {
+        const blend=THREE.MathUtils.smoothstep(this.outcomeElapsed,.34,.98);
+        const previous=THREE.MathUtils.smoothstep(this.outcomeElapsed-dt,.34,.98);
+        const t=blend===1?1:(blend-previous)/(1-previous);
+        const extend=THREE.MathUtils.smoothstep(this.outcomeElapsed,.73,1.18);
+        catcher.body.position.y*=1-t;
+        catcher.spine.rotation.x*=1-t;
+        catcher.headPivot.rotation.x*=1-t;
+        for(const leg of [catcher.leftLegPivot,catcher.rightLegPivot,catcher.leftKneePivot,catcher.rightKneePivot,catcher.leftAnkle,catcher.rightAnkle]) {
+          leg.rotation.x*=1-t;
+        }
+        const angle=-1.35-extend*1.62;
+        if(t>0){
+          catcher.rightArmPivot.quaternion.slerp(this.raisePose.setFromAxisAngle(this.armAxis,angle),t);
+          catcher.rightElbowPivot.quaternion.slerp(this.raisePose.setFromAxisAngle(this.armAxis,-.68+.59*extend),t);
+          catcher.leftArmPivot.quaternion.slerp(this.raisePose.setFromAxisAngle(this.armAxis,-1.05+.82*extend),t);
+          catcher.leftElbowPivot.quaternion.slerp(this.raisePose.setFromAxisAngle(this.armAxis,-.63),t);
+          this.handPosition.set(0,-.31,0);
+          catcher.rightElbowPivot.localToWorld(this.handPosition);
+          this.ballMesh.position.lerp(this.handPosition,t);
         }
       }
-    });
-
-    const chaser = this.fielders[closestIdx];
-    if (chaser) {
-      const dx = bx - chaser.x;
-      const dz = bz - chaser.z;
-      const dist = Math.hypot(dx, dz);
-      if (dist > 0.8) {
-        const step = Math.min(dist, chaser.cfg.speed * dt);
-        chaser.x += (dx / dist) * step;
-        chaser.z += (dz / dist) * step;
-        chaser.rig.root.position.set(chaser.x, 0, chaser.z);
-        chaser.rig.root.lookAt(bx, 0, bz);
-        const runPhase = Math.sin(this.elapsedSec * 16);
-        chaser.rig.leftLegPivot.rotation.x = runPhase * 0.65;
-        chaser.rig.rightLegPivot.rotation.x = -runPhase * 0.65;
-        chaser.rig.leftArmPivot.rotation.x = -runPhase * 0.55;
-        chaser.rig.rightArmPivot.rotation.x = runPhase * 0.55;
-      }
     }
-  }
-
-  private updateBatterAnimation(dt: number): void {
+    if(this.signal && this.deliveryPhase==='outcome') {
+      const t=this.outcomeElapsed;
+      const raised=THREE.MathUtils.smoothstep(t,0,.21);
+      const out=this.signal==='out';
+      const circle=this.signal==='noBall'?THREE.MathUtils.smoothstep(t,.51,.81):0;
+      const phase=(t-.6)*10;
+      this.umpire.leftArmPivot.rotation.set(0,0,this.signal==='wide'?-raised*Math.PI/2:0);
+      this.umpire.rightArmPivot.rotation.set(-circle*.24*Math.sin(phase),0,
+        raised*(out?Math.PI:Math.PI/2)+circle*(Math.PI/2+.24*Math.cos(phase)));
+      this.umpire.rightElbowPivot.rotation.x=out?-.12*raised:0;
+    }
     if (this.celebrationTimer > 0) {
-      this.celebrationTimer = Math.max(0, this.celebrationTimer - dt);
-      const cp = Math.sin(this.elapsedSec * 9);
-      if (this.celebrationType === 'bat_six' || this.celebrationType === 'bat_four') {
-        // Kneeling/triumphant bat-raised celebration inspired by video milestone clip
-        this.batter.body.position.y = this.celebrationType === 'bat_six' ? -0.34 : -0.05;
-        this.batter.leftKneePivot.rotation.x = this.celebrationType === 'bat_six' ? 1.15 : 0.28;
-        this.batter.rightKneePivot.rotation.x = this.celebrationType === 'bat_six' ? 0.95 : 0.24;
-        this.batter.rightArmPivot.rotation.set(-2.45 + cp * 0.14, 0, -0.2);
-        this.batter.rightElbowPivot.rotation.set(-0.35, 0, 0);
-        this.batter.leftArmPivot.rotation.set(-2.15 + cp * 0.18, 0, 0.25);
-        this.batter.leftElbowPivot.rotation.set(-0.3, 0, 0);
-      } else if (this.celebrationType === 'wicket') {
-        // Bowler triumphant leap & raised arms celebration!
-        this.bowler.root.position.y = Math.max(0, Math.sin(this.elapsedSec * 12) * 0.22);
-        this.bowler.leftArmPivot.rotation.set(-2.55 + cp * 0.2, 0, 0.35);
-        this.bowler.rightArmPivot.rotation.set(-2.55 - cp * 0.2, 0, -0.35);
-        this.bowler.leftElbowPivot.rotation.set(-0.25, 0, 0);
-        this.bowler.rightElbowPivot.rotation.set(-0.25, 0, 0);
-      }
-      return;
-    }
-
-    if (this.swingAnimTimer > 0) {
-      this.swingAnimTimer = Math.max(0, this.swingAnimTimer - dt);
-      const p = 1 - this.swingAnimTimer / 0.48; // 0..1 swing cycle
-      const swingCurve = p < 0.30 ? -Math.sin((p / 0.30) * Math.PI * 0.5) * 0.92 : Math.sin(((p - 0.30) / 0.70) * Math.PI * 0.5) * 1.65;
-      const absAim = Math.abs(this.swingSideAngle);
-      const isHorizontalShot = absAim > 42; // Pull / Cut / Hook horizontal bat plane
-      const strideZ = this.activeFootwork === 'front' ? -0.30 * Math.sin(p * Math.PI) : 0.15 * Math.sin(p * Math.PI);
-
-      this.batter.root.position.z = PITCH_CONSTANTS.BATTER_STANCE_Z + strideZ;
-      this.batter.body.position.y = -0.06 - Math.sin(p * Math.PI) * (this.activeFootwork === 'front' ? 0.12 : 0.04);
-      this.batter.body.rotation.y = (-this.swingSideAngle * Math.PI) / 290 + swingCurve * 0.52;
-      this.batter.body.rotation.x = this.activeFootwork === 'front' ? 0.28 : 0.06;
-      this.batter.leftKneePivot.rotation.x = 0.28 + Math.sin(p * Math.PI) * (this.activeFootwork === 'front' ? 0.38 : 0.12);
-      this.batter.rightKneePivot.rotation.x = 0.24 + Math.sin(p * Math.PI) * 0.16;
-
-      // Two-handed high follow-through matching Dream Cricket lofted shots!
-      this.batter.rightArmPivot.rotation.x = -0.82 - swingCurve * (this.swingLoft ? 1.42 : 0.85);
-      this.batter.rightArmPivot.rotation.z = isHorizontalShot ? (this.swingSideAngle < 0 ? 0.58 : -0.58) : -0.18;
-      this.batter.rightElbowPivot.rotation.x = -0.45 - Math.max(0, swingCurve) * 0.52;
-      this.batter.leftArmPivot.rotation.x = -0.78 - swingCurve * (this.swingLoft ? 1.25 : 0.72);
-      this.batter.leftElbowPivot.rotation.x = -0.52 - Math.max(0, swingCurve) * 0.45;
-
-      if (this.batter.batPivot) {
-        this.batter.batPivot.rotation.x = 0.25 + swingCurve * (this.swingLoft ? 1.15 : 0.9);
-        this.batter.batPivot.rotation.z = isHorizontalShot ? (this.swingSideAngle < 0 ? 0.65 : -0.55) : 0.1;
-      }
-      if (this.swingAnimTimer === 0) {
-        this.resetBatterStance();
-      }
-    } else if (this.appMode === 'playing' && this.deliveryPhase === 'runup') {
-      // Subtle ready backlift trigger as bowler runs in
-      const lift = Math.sin(this.elapsedSec * 3.8) * 0.08;
-      this.batter.rightArmPivot.rotation.x = -0.78 + lift;
-      if (this.batter.batPivot) {
-        this.batter.batPivot.rotation.x = 0.45 + lift;
+      this.celebrationTimer -= dt;
+      const salute = THREE.MathUtils.smoothstep(this.outcomeElapsed,0,0.32)
+        * THREE.MathUtils.smoothstep(this.celebrationTimer,0,0.35);
+      if (this.celebrationType === 'wicket') {
+        this.bowler.leftArmPivot.rotation.set(-2.64 * salute, 0, -0.33 * salute);
+        this.bowler.rightArmPivot.rotation.set(-2.64 * salute, 0, 0.33 * salute);
+        this.bowler.root.position.y = Math.max(0, Math.sin(this.outcomeElapsed * 7)) * 0.14 * salute;
+      } else {
+        if(this.signal) return;
+        const six = this.celebrationType === 'bat_six';
+        this.umpire.rightArmPivot.rotation.z = (six ? Math.PI : Math.PI / 2) * salute;
+        this.umpire.rightArmPivot.rotation.x = six ? 0 : Math.sin(this.outcomeElapsed * 8) * salute;
+        this.umpire.leftArmPivot.rotation.z = six ? -Math.PI * salute : 0;
       }
     }
   }
@@ -1404,14 +1493,18 @@ export class CricketSceneEngine {
 
   private updateCamera(dt: number): void {
     if (this.appMode === 'title') {
-      // Sweeping golden-hour stadium orbit for the Title Screen
-      const a = this.elapsedSec * 0.14;
-      this.camPosTarget.set(Math.sin(a) * 44, 15.5 + Math.sin(a * 0.7) * 2.5, Math.cos(a) * 44);
-      this.camLookTarget.set(0, 1.4, 0);
+      const t = this.reducedMotion ? 8 : this.elapsedSec;
+      const tall = this.camera.aspect < 1;
+      const arc = 0.12 * Math.sin(t * 0.23) - 0.15 * Math.exp(-t);
+      const d = (tall ? 2.65 : 2.43) + 0.68 * Math.exp(-t * 1.5);
+      const a = -0.76 + arc;
+      this.camPosTarget.set(-0.35 + Math.sin(a) * d, 1.09 + Math.sin(t * 0.3) * 0.06, 9.05 + Math.cos(a) * d);
+      const frame = tall ? 0 : this.camera.aspect * d * 0.171;
+      this.camLookTarget.set(-0.35 - frame * Math.cos(a), tall ? 0.94 : 1.22, 9.05 + frame * Math.sin(a));
     } else {
       const mode =
         this.cameraPreset === 'auto'
-          ? this.deliveryPhase === 'shot_flight'
+          ? this.deliveryPhase === 'shot_flight' || (this.deliveryPhase === 'outcome' && this.ballSim?.hitBat && this.outcomeElapsed < 0.54)
             ? 'follow'
             : this.playerRole === 'bowling'
             ? 'bowler'
@@ -1420,13 +1513,17 @@ export class CricketSceneEngine {
 
       switch (mode) {
         case 'batter':
-          this.camPosTarget.set(-0.35, 2.25, 13.5);
-          this.camLookTarget.set(0.04, 0.92, -6.5);
+          this.camPosTarget.set(-0.08, 3.12, 16.65);
+          this.camLookTarget.set(0, 0.17, 1.6);
           break;
-        case 'bowler':
-          this.camPosTarget.set(0.45, 3.0, -16.2);
-          this.camLookTarget.set(0, 0.85, 8.8);
+        case 'bowler': {
+          const live = this.deliveryPhase === 'in_flight';
+          const push = live && !this.reducedMotion && this.cameraPreset === 'auto'
+            ? THREE.MathUtils.smoothstep(this.deliveryFlightElapsed / this.predictedIdealTime, 0, 0.82) : 0;
+          this.camPosTarget.set(1.18, 5.2, -22.8 + push * 10);
+          this.camLookTarget.set(0, 0.55, 1.6 + push * 6.8);
           break;
+        }
         case 'broadcast':
           this.camPosTarget.set(16.5, 9.2, 21.5);
           this.camLookTarget.set(0, 0.9, 1.0);
@@ -1437,23 +1534,33 @@ export class CricketSceneEngine {
           break;
         case 'follow': {
           const bp = this.ballMesh.position;
-          const dist = Math.hypot(bp.x, bp.z) || 1;
-          const nx = bp.x / dist;
-          const nz = bp.z / dist;
-          this.camPosTarget.set(bp.x - nx * 16, Math.max(6.5, bp.y * 0.45 + 6.8), bp.z - nz * 16);
-          this.camLookTarget.set(bp.x, Math.max(0.5, bp.y * 0.6), bp.z);
+          if (this.playerRole === 'bowling') {
+            // Cut out to the high stand immediately on contact, then pan
+            // toward the intercept instead of crossing the pitch at speed.
+            this.camPosTarget.set(bp.x * 0.68 + 3, 15 + bp.y * 0.48, bp.z * 0.68 - 25);
+            this.camLookTarget.set(bp.x, Math.max(0.38, bp.y), bp.z);
+            if (this.shotFlightElapsed === 0) {
+              this.camera.position.copy(this.camPosTarget);
+              this.camLookCurrent.copy(this.camLookTarget);
+            }
+            break;
+          }
+          const dir = _vec3B.set(this.intercept.x, 0, this.intercept.z - PITCH_CONSTANTS.BATTER_STANCE_Z).normalize();
+          const boom = Math.min(15, 6 + this.shotFlightElapsed * 6);
+          this.camPosTarget.set(bp.x - dir.x * boom + dir.z * 2, 3.1 + Math.min(7, this.shotFlightElapsed * 4) + bp.y * 0.5, bp.z - dir.z * boom - dir.x * 2);
+          this.camLookTarget.set(bp.x, Math.max(0.45, bp.y), bp.z);
           break;
         }
       }
     }
 
-    const k = this.deliveryPhase === 'shot_flight' ? 4.5 : 3.2;
+    const k = this.deliveryPhase === 'shot_flight' ? 9 : this.deliveryPhase === 'in_flight' ? 7 : 4.5;
     const alpha = 1 - Math.exp(-k * dt);
     this.camera.position.lerp(this.camPosTarget, alpha);
     this.camLookCurrent.lerp(this.camLookTarget, alpha);
 
     // Apply decaying trauma * trauma rotational micro-shake
-    const shake = this.cameraTrauma * this.cameraTrauma * 0.35;
+    const shake = this.reducedMotion ? 0 : this.cameraTrauma * this.cameraTrauma * 0.35;
     _vec3A.copy(this.camLookCurrent);
     if (shake > 0.001) {
       _vec3A.x += (Math.random() - 0.5) * shake;
@@ -1470,9 +1577,26 @@ export class CricketSceneEngine {
     this.resizeObserver?.disconnect();
     window.removeEventListener('blur', this.handleWindowBlurBound);
     window.removeEventListener('keydown', this.handleKeyDownBound);
+    this.deliveryClip.dispose();
     this.audio.dispose();
+    this.strikerWicket.dispose();
+    this.bowlerWicket.dispose();
+    this.scene.environment?.dispose();
 
+    const textures = new Set<THREE.Texture>();
     this.scene.traverse((obj) => {
+      if (obj instanceof THREE.SkinnedMesh) obj.skeleton.dispose();
+      if (obj instanceof THREE.InstancedMesh) obj.dispose();
+      if (obj instanceof THREE.Sprite || obj instanceof THREE.Line || obj instanceof THREE.Mesh) {
+        const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const material of materials) {
+          for (const prop of Object.values(material)) if (prop instanceof THREE.Texture) textures.add(prop);
+        }
+        if (!(obj instanceof THREE.Mesh)) {
+          obj.geometry.dispose();
+          materials.forEach(m => m.dispose());
+        }
+      }
       if ((obj as THREE.Mesh).isMesh) {
         const mesh = obj as THREE.Mesh;
         mesh.geometry?.dispose();
@@ -1484,6 +1608,7 @@ export class CricketSceneEngine {
         }
       }
     });
+    textures.forEach(tex => tex.dispose());
     this.renderer.dispose();
     if (this.renderer.domElement.parentElement === this.container) {
       this.container.removeChild(this.renderer.domElement);

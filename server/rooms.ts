@@ -1,20 +1,18 @@
+import { adjudicate, winningPenalty } from '../src/game/umpire';
+import { fieldFromIds, validField, lookupShot, DELIVERIES } from '../src/game/tactics';
 import type { WebSocket } from 'ws';
 import {
-  checkStumpsCollision,
+  classifyCricketShotName,
   computeBatBallImpact,
-  createInitialBallState,
   evaluateBallInField,
-  isWideDelivery,
   predictDeliveryTrajectory,
-  stepBallPhysics,
 } from '../src/game/physics';
 import {
   applyDeliveryOutcome,
   createMatchState,
-  STANDARD_FIELD,
   startSecondInnings,
 } from '../src/game/rules';
-import { getTeam, TEAM_CODES, TeamCode } from '../src/game/teams';
+import { getTeam, competitionTeams, TEAM_CODES, TeamCode } from '../src/game/teams';
 import type { DeliveryOutcome, DeliveryPlan, ShotInput, Vec3 } from '../src/game/types';
 import type {
   ClientMessage,
@@ -119,7 +117,7 @@ export class CricketRoomManager {
         this.bowlDelivery(ws, msg.plan);
         break;
       case 'shot:swing':
-        this.resolveSwing(ws, msg.shot, msg.contactPos);
+        this.resolveSwing(ws, msg.shot);
         break;
       case 'chat:send':
         this.sendChat(ws, msg.text);
@@ -244,14 +242,15 @@ export class CricketRoomManager {
     this.leaveSocket(ws);
     const cleanName = (playerName || 'Player').trim().slice(0, 18) || 'Player';
     const hostCode = room.snapshot.players[0]?.teamCode ?? 'IND';
-    const fallbackCode: TeamCode = hostCode === 'AUS' ? 'IND' : 'AUS';
-    const safeTeam: TeamCode = teamCode && TEAM_CODES.includes(teamCode) ? teamCode : fallbackCode;
+    const choices=competitionTeams(hostCode);
+    const safeTeam=teamCode && teamCode!==hostCode && choices.includes(teamCode)
+      ? teamCode : choices.find(c=>c!==hostCode)!;
     const existing = room.snapshot.players.find((p) => p.id === playerId);
 
     if (existing) {
       existing.connected = true;
       existing.name = cleanName;
-      existing.teamCode = safeTeam;
+      // Reconnect with the original team, even if the lobby defaults changed.
     } else if (room.snapshot.players.length < 2) {
       room.snapshot.players.push({
         id: playerId,
@@ -279,7 +278,10 @@ export class CricketRoomManager {
 
     if (teamCode && TEAM_CODES.includes(teamCode)) {
       const me = room.room.snapshot.players.find((p) => p.id === room.meta.playerId);
-      if (me) me.teamCode = teamCode;
+      const opponent=room.room.snapshot.players.find(p=>p.id!==room.meta.playerId);
+      if (me && teamCode!==opponent?.teamCode && competitionTeams(me.teamCode).includes(teamCode)) {
+        me.teamCode=teamCode;
+      }
     }
 
     if (room.meta.playerId === room.room.snapshot.hostId) {
@@ -397,9 +399,11 @@ export class CricketRoomManager {
     }
 
     const sanitizedPlan: DeliveryPlan = {
-      type: plan.type,
-      targetX: Math.max(-1.05, Math.min(1.05, Number(plan.targetX) || 0)),
-      targetZ: Math.max(-2.5, Math.min(8.3, Number(plan.targetZ) || 4)),
+      type: DELIVERIES.find(d => d.type === plan.type)?.type ?? 'fast',
+      field: match.currentInnings.fieldLock ?? (plan.field && validField(plan.field) ? [...plan.field] : undefined),
+      frontFootOverstep: plan.frontFootOverstep===true,
+      targetX: Math.max(-1.25, Math.min(1.25, Number(plan.targetX) || 0)),
+      targetZ: Math.max(-2.5, Math.min(8.3, Number.isFinite(plan.targetZ) ? plan.targetZ : 4)),
       speedKph: Math.max(78, Math.min(156, Number(plan.speedKph) || 135)),
       swingForce: Math.max(-1, Math.min(1, Number(plan.swingForce) || 0)),
       spinRpm: Math.max(-2800, Math.min(2800, Number(plan.spinRpm) || 0)),
@@ -425,12 +429,12 @@ export class CricketRoomManager {
     this.clearDeliveryTimer(room);
     room.deliveryTimer = setTimeout(() => {
       if (room.awaitingShot && room.snapshot.deliverySeq === seq && room.snapshot.pendingDelivery) {
-        this.finalizeDelivery(room, room.snapshot.pendingDelivery, null, null);
+        this.finalizeDelivery(room, room.snapshot.pendingDelivery, null);
       }
     }, 3400);
   }
 
-  private resolveSwing(ws: WebSocket, shot: ShotInput, contactPos: Vec3): void {
+  private resolveSwing(ws: WebSocket, shot: ShotInput): void {
     const auth = this.getAuthorizedRoom(ws);
     if (!auth) return;
     const { room, meta } = auth;
@@ -442,56 +446,41 @@ export class CricketRoomManager {
       return;
     }
 
-    this.finalizeDelivery(room, room.snapshot.pendingDelivery, shot, contactPos);
+    this.finalizeDelivery(room, room.snapshot.pendingDelivery, shot);
   }
 
   private finalizeDelivery(
     room: ManagedRoom,
     plan: DeliveryPlan,
     shot: ShotInput | null,
-    contactPos: Vec3 | null,
   ): void {
     if (!room.snapshot.match || !room.awaitingShot) return;
     room.awaitingShot = false;
     this.clearDeliveryTimer(room);
 
     const pred = predictDeliveryTrajectory(plan);
-    const hitOrigin: Vec3 = contactPos ?? pred.idealContactPos;
-
-    // Derive incoming ball velocity at contact
-    const sim = createInitialBallState(plan);
-    const dt = 0.01;
-    for (let t = 0; t < pred.idealContactTime; t += dt) {
-      stepBallPhysics(sim, dt);
-    }
-
+    const hitOrigin = pred.idealContactPos;
+    const innings = room.snapshot.match.currentInnings;
+    const striker = getTeam(innings.battingTeamCode).players[innings.strikerIndex];
     let exitVel: Vec3 | null = null;
-    let outcome: DeliveryOutcome;
+    let contact: DeliveryOutcome | undefined;
 
-    if (isWideDelivery(pred.idealContactPos) && (!shot || Math.abs(shot.swingTimeOffsetSec) > 0.24)) {
-      outcome = {
-        kind: 'wide',
-        runs: 1,
-        isExtra: true,
-        isWicket: false,
-        timing: null,
-        distanceMeters: 0,
-        exitSpeedKph: 0,
-        shotAngleDeg: 0,
-        commentary: 'Wide ball! Extra run added.',
+    const penalty=winningPenalty(plan,pred,room.snapshot.match);
+    const impact = !penalty && shot && Number.isFinite(shot.aimAngleDeg)
+      ? computeBatBallImpact(pred.contactVelocity, shot, hitOrigin, striker.battingPower)
+      : null;
+    if (shot && impact && impact.timing !== 'miss') {
+      exitVel = impact.exitVel;
+      const result = evaluateBallInField(hitOrigin, exitVel, impact.timing, fieldFromIds(plan.field), shot.aimAngleDeg);
+      contact = {
+        ...result.outcome,
+        shotName: lookupShot(shot.shotId)?.name ?? classifyCricketShotName(shot.aimAngleDeg, shot.footwork, shot.loft),
+        timingOffsetMs: Math.round(shot.swingTimeOffsetSec * 1000),
+        deliveryType: plan.type,
+        deliverySpeedKph: plan.speedKph,
       };
-    } else if (shot && Math.abs(shot.swingTimeOffsetSec) <= 0.24) {
-      const impact = computeBatBallImpact(sim.vel, shot);
-      if (impact.timing === 'miss') {
-        outcome = this.evaluateMissedBall(plan);
-      } else {
-        exitVel = impact.exitVel;
-        const evalRes = evaluateBallInField(hitOrigin, exitVel, impact.timing, STANDARD_FIELD, shot.aimAngleDeg);
-        outcome = evalRes.outcome;
-      }
-    } else {
-      outcome = this.evaluateMissedBall(plan);
     }
+    const outcome = penalty ?? adjudicate(plan,pred,innings,contact,shot?.creaseOffsetX);
 
     const applied = applyDeliveryOutcome(room.snapshot.match, outcome);
     room.snapshot.match = applied.nextMatch;
@@ -520,47 +509,6 @@ export class CricketRoomManager {
       inningsEnded: applied.inningsEnded,
       matchEnded: applied.matchEnded,
     });
-  }
-
-  private evaluateMissedBall(plan: DeliveryPlan): DeliveryOutcome {
-    const sim = createInitialBallState(plan);
-    const dt = 0.008;
-    let bowled = false;
-    for (let t = 0; t < 1.5; t += dt) {
-      const prev = { ...sim.pos };
-      stepBallPhysics(sim, dt);
-      if (checkStumpsCollision(prev, sim.pos)) {
-        bowled = true;
-        break;
-      }
-      if (sim.pos.z > 12) break;
-    }
-
-    if (bowled) {
-      return {
-        kind: 'bowled',
-        runs: 0,
-        isExtra: false,
-        isWicket: true,
-        timing: 'miss',
-        distanceMeters: 0,
-        exitSpeedKph: 0,
-        shotAngleDeg: 0,
-        commentary: 'BOWLED! Timber shattered!',
-      };
-    }
-
-    return {
-      kind: 'dot',
-      runs: 0,
-      isExtra: false,
-      isWicket: false,
-      timing: 'miss',
-      distanceMeters: 0,
-      exitSpeedKph: 0,
-      shotAngleDeg: 0,
-      commentary: 'Beaten! Safe through to the keeper.',
-    };
   }
 
   private sendChat(ws: WebSocket, rawText: string): void {

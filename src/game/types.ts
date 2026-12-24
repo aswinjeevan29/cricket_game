@@ -30,7 +30,8 @@ export const PITCH_CONSTANTS = {
   BOWLER_RELEASE_Y: 2.05,
 } as const;
 
-export type DeliveryType = 'fast' | 'outswing' | 'inswing' | 'spin' | 'bouncer' | 'yorker';
+export type DeliveryType = 'fast' | 'outswing' | 'inswing' | 'spin' | 'bouncer' | 'yorker'
+  | 'slower' | 'offcutter' | 'legcutter' | 'legbreak' | 'googly' | 'topspin' | 'armball' | 'flipper' | 'slider' | 'doosra';
 
 export type ShotTiming = 'early' | 'good' | 'perfect' | 'late' | 'miss';
 
@@ -61,16 +62,19 @@ export interface Vec3 {
 }
 
 export interface DeliveryPlan {
+  field?: string[];
+  frontFootOverstep?: boolean;
   type: DeliveryType;
-  targetX: number; // Pitch landing X (-1.0 to +1.0)
-  targetZ: number; // Pitch landing Z (-3.0 to +8.2)
+  targetX: number; // Pitch landing X (-1.25 to +1.25)
+  targetZ: number; // Pitch landing Z (-2.5 to +8.3)
   speedKph: number; // 80 - 152 kph
   swingForce: number; // Lateral Magnus acceleration factor (-1 to +1)
   spinRpm: number; // Spin rate along Y axis (+off-spin toward leg, -leg-spin)
 }
 
 export interface ShotInput {
-  aimAngleDeg: number; // -85 (fine leg) to +85 (third man), 0 = straight drive
+  shotId?: string;
+  aimAngleDeg: number; // -155 (fine leg) to +155 (third man), 0 = straight drive
   loft: boolean; // Lofted shot (hits for 6 potential, higher catch risk)
   footwork: FootworkType;
   swingTimeOffsetSec: number; // Delta from ideal bat contact time (0 = perfect)
@@ -107,6 +111,10 @@ export interface FielderRuntime extends FielderConfig {
 }
 
 export interface DeliveryOutcome {
+  noBall?: string;
+  shortBall?: boolean;
+  field?: string[];
+  protectedWicket?: 'bowled' | 'caught';
   kind: BallOutcomeKind;
   runs: number;
   isExtra: boolean;
@@ -167,6 +175,11 @@ export interface InningsState {
   fours: number;
   sixes: number;
   extras: number;
+  wides: number;
+  noBalls: number;
+  shortBalls: number;
+  freeHit: boolean;
+  fieldLock?: string[];
   bestShotMeters: number;
   bestShotSpeedKph: number;
   overRuns: number[]; // runs scored in each over index
